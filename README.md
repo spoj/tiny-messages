@@ -12,7 +12,7 @@ Use recent Git (2.49 or newer recommended), OpenSSH **10.6+** with `ssh-mldsa44-
 cargo install --path . --locked
 ```
 
-On Windows use a current Git for Windows with the bundled OpenSSH tools. On macOS install `git` and `openssh` with Homebrew and put their `bin` directories first on PATH. To select a specific signing tool set `TMSG_SSH_KEYGEN` to the full path to `ssh-keygen`. There is no fallback to legacy keys. Git transport authentication is separate from message signing. The client ignores global Git configuration and disables interactive prompts; use SSH with an already verified host, e.g. a dedicated SSH configuration entry and repo-only key. Use `git@alias:path`, `ssh://alias/path` or a local bare path. Private HTTPS credential helpers are not loaded. Do not put credentials in URLs.
+On Windows use a current Git for Windows with the bundled OpenSSH tools. On macOS install `git` and `openssh` with Homebrew and put their `bin` directories first on PATH. To select a specific signing tool set `TMSG_SSH_KEYGEN` to the full path to `ssh-keygen`. There is no fallback to legacy keys. For a native Windows SSH agent, point `TMSG_SSH` to the absolute path to the corresponding `ssh.exe`. This does not change the signing tool. Git transport authentication is separate from message signing. The client ignores global Git configuration and disables interactive prompts; use SSH with an already verified host, e.g. a dedicated SSH configuration entry and repo-only key. Use `git@alias:path`, `ssh://alias/path` or a local bare path. Private HTTPS credential helpers are not loaded. Do not put credentials in URLs.
 
 ## First mailbox
 

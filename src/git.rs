@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -18,6 +18,7 @@ use wait_timeout::ChildExt;
 const KEY_TYPE: &str = "ssh-mldsa44-ed25519";
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 const IO_LIMIT: usize = 8 * 1024 * 1024;
+const DIAGNOSTIC_LIMIT: u64 = 32 * 1024;
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -50,7 +51,8 @@ impl Git {
             "-f",
             "sign",
         ]);
-        successful(self.execute(cmd, &[], LOCAL_TIMEOUT)?, "ssh-keygen")
+        self.execute(cmd, &[], LOCAL_TIMEOUT)?
+            .success("ssh-keygen")
             .context("hybrid signing key generation failed; use OpenSSH 10.6+ (TMSG_SSH_KEYGEN)")?;
 
         let tmp_priv = TempPath::try_from_path(stage.path().join("sign"))?;
@@ -82,16 +84,26 @@ impl Git {
             "--object-format=sha1",
             "store.git",
         ]);
-        successful(self.execute(cmd, &[], LOCAL_TIMEOUT)?, "git init")?;
+        self.execute(cmd, &[], LOCAL_TIMEOUT)?.success("git init")?;
         Ok(())
     }
 
     pub fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-        successful(self.run_raw(args, input)?, "git")
+        let operation = match args.first().copied() {
+            Some("fetch") => "git fetch",
+            Some("push") => "git push",
+            Some("ls-remote") => "git ls-remote",
+            Some("config") => "git config",
+            _ => "git",
+        };
+        self.run_raw(args, input)
+            .context(operation)?
+            .success(operation)
     }
 
     pub fn status(&self, args: &[&str]) -> Result<(i32, Vec<u8>)> {
-        self.run_raw(args, &[])
+        let output = self.run_raw(args, &[])?;
+        Ok((output.code, output.stdout))
     }
 
     pub fn commit(&self, parent: Option<&str>, tree: &str, body: &[u8]) -> Result<String> {
@@ -113,10 +125,9 @@ impl Git {
             cmd.args(["-p", parent]);
         }
         cmd.args(["-F", "-"]);
-        let result = successful(
-            self.execute(cmd, body, LOCAL_TIMEOUT)?,
-            "git commit signing",
-        )?;
+        let result = self
+            .execute(cmd, body, LOCAL_TIMEOUT)?
+            .success("git commit signing")?;
         let id = std::str::from_utf8(&result)?;
         let id = id.strip_suffix('\n').unwrap_or(id);
         ensure!(lower_hex(id, 40), "unexpected git commit object ID");
@@ -147,10 +158,9 @@ impl Git {
             id,
             "--",
         ]);
-        let result = successful(
-            self.execute(cmd, &[], LOCAL_TIMEOUT)?,
-            "git signature inspection",
-        )?;
+        let output = self.execute(cmd, &[], LOCAL_TIMEOUT)?;
+        let hint = output.hint;
+        let result = output.success("git signature inspection")?;
         let result = std::str::from_utf8(&result)?;
         let fields: Vec<_> = result
             .strip_suffix('\n')
@@ -186,11 +196,14 @@ impl Git {
             }
             // Git also reports B for an unavailable or failing ssh-keygen.
             // It cannot safely be interpreted as a bad remote signature.
-            _ => bail!("indeterminate Git SSH signature verification"),
+            _ => Err(with_hint(
+                "indeterminate Git SSH signature verification",
+                hint,
+            )),
         }
     }
 
-    fn run_raw(&self, args: &[&str], input: &[u8]) -> Result<(i32, Vec<u8>)> {
+    fn run_raw(&self, args: &[&str], input: &[u8]) -> Result<Output> {
         let programs = Programs::find()?;
         let mut cmd = self.git_command(&programs, true)?;
         cmd.args(args);
@@ -260,15 +273,40 @@ impl Git {
             &self.home.join("store.git/config"),
         );
         config_path(&mut cmd, "core.attributesFile", Path::new(NULL_DEVICE));
+        let ssh = if let Some(path) = env::var_os("TMSG_SSH").map(PathBuf::from) {
+            ensure!(
+                path.is_absolute() && path.is_file(),
+                "TMSG_SSH must be an absolute path to an SSH executable"
+            );
+            #[cfg(windows)]
+            {
+                ensure!(
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+                    "TMSG_SSH must select an .exe on Windows"
+                );
+                cmd.env("MSYS2_ARG_CONV_EXCL", "*");
+            }
+            // Quoted shell expansion is a single argv word, never shell code.
+            cmd.env("TMSG_SSH", tool_path(&path));
+            r#""$TMSG_SSH""#
+        } else {
+            "ssh"
+        };
+        cmd.arg("-c").arg(format!("core.sshCommand={ssh} -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=10 -oServerAliveCountMax=2"));
         cmd.args([
-            "-c", "core.askPass=",
-            // A fixed command, never interpolated with untrusted data.
-            "-c", "core.sshCommand=ssh -oBatchMode=yes -oConnectTimeout=15 -oServerAliveInterval=10 -oServerAliveCountMax=2",
-            "-c", "ssh.variant=ssh",
-            "-c", "credential.interactive=false",
-            "-c", "http.followRedirects=false",
-            "-c", "maintenance.auto=false",
-            "-c", "gc.auto=0",
+            "-c",
+            "core.askPass=",
+            "-c",
+            "ssh.variant=ssh",
+            "-c",
+            "credential.interactive=false",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ]);
         Ok(cmd)
     }
@@ -287,7 +325,7 @@ impl Git {
         Ok(cmd)
     }
 
-    fn execute(&self, cmd: Command, input: &[u8], timeout: Duration) -> Result<(i32, Vec<u8>)> {
+    fn execute(&self, cmd: Command, input: &[u8], timeout: Duration) -> Result<Output> {
         ensure!(input.len() <= IO_LIMIT, "subprocess input exceeds limit");
         let stdin = if input.is_empty() {
             Stdio::null()
@@ -366,8 +404,15 @@ fn find_program(paths: &[PathBuf], name: &Path) -> Option<PathBuf> {
 fn config_path(cmd: &mut Command, key: &str, path: &Path) {
     let mut arg = OsString::from(key);
     arg.push("=");
+    arg.push(tool_path(path));
+    cmd.arg("-c").arg(arg);
+}
+
+fn tool_path(path: &Path) -> OsString {
     #[cfg(not(windows))]
-    arg.push(path.as_os_str());
+    {
+        path.as_os_str().to_owned()
+    }
     #[cfg(windows)]
     {
         // Slash-separated Windows paths work across native Git and MSYS OpenSSH.
@@ -383,9 +428,8 @@ fn config_path(cmd: &mut Command, key: &str, path: &Path) {
                 }
             })
             .collect();
-        arg.push(OsString::from_wide(&path));
+        OsString::from_wide(&path)
     }
-    cmd.arg("-c").arg(arg);
 }
 
 fn absent(path: &Path) -> Result<()> {
@@ -442,12 +486,128 @@ fn valid_fingerprint(value: &str) -> bool {
         .is_some_and(|hash| hash.len() == 32)
 }
 
-fn successful((code, output): (i32, Vec<u8>), operation: &str) -> Result<Vec<u8>> {
-    ensure!(code == 0, "{operation} failed (exit {code})");
-    Ok(output)
+struct Output {
+    code: i32,
+    stdout: Vec<u8>,
+    hint: Option<&'static str>,
 }
 
-fn capture(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<(i32, Vec<u8>)> {
+impl Output {
+    fn success(self, operation: &str) -> Result<Vec<u8>> {
+        if self.code == 0 {
+            return Ok(self.stdout);
+        }
+        Err(with_hint(
+            &format!("{operation} failed (exit {})", self.code),
+            self.hint,
+        ))
+    }
+}
+
+fn with_hint(message: &str, hint: Option<&str>) -> anyhow::Error {
+    match hint {
+        Some(hint) => anyhow!("{message}: {hint}"),
+        None => anyhow!("{message}"),
+    }
+}
+
+/// Stderr is only an untrusted diagnostic hint, never a protocol decision.
+fn diagnostic(stderr: &[u8]) -> Option<&'static str> {
+    const REPO: &str =
+        "repository or branch unavailable; check the mailbox URL, main branch and Git access";
+    // Alternatives within a category are separated by `|`.
+    const HINTS: &[(&str, &str)] = &[
+        (
+            "host key verification failed|remote host identification has changed",
+            "SSH host key verification failed; verify the host key independently before updating known_hosts",
+        ),
+        (
+            "ssl certificate problem|server certificate verification failed",
+            "HTTPS certificate verification failed; check the host and trusted CA configuration",
+        ),
+        (
+            "permission denied (|too many authentication failures|sign_and_send_pubkey: signing failed",
+            "SSH authentication failed; check the selected SSH key, agent and repository access",
+        ),
+        (
+            "authentication failed|terminal prompts disabled|invalid username or token|http basic: access denied|returned error: 401|returned error: 403",
+            "Git authentication or access denied; check credentials and repository permissions (prompts are disabled)",
+        ),
+        (
+            "repository not found|does not appear to be a git repository|couldn't find remote ref",
+            REPO,
+        ),
+        (
+            "disk quota exceeded|no space left on device|file size limit|storage quota",
+            "storage or size limit reached; check disk space and repository limits",
+        ),
+        (
+            "non-fast-forward|fetch first",
+            "push would not fast-forward; sync and reconcile the mailbox before retrying",
+        ),
+        (
+            "hook declined|protected branch|repository rule violations|remote rejected",
+            "remote rejected the push; check the host's branch rules and write permissions",
+        ),
+        (
+            "bad config line|bad configuration option|bad boolean config value|unable to read config file",
+            "invalid or unreadable Git/SSH configuration; check mailbox-local Git config and SSH host settings",
+        ),
+        (
+            "unknown key type|unknown option|unknown switch|unsupported option|cannot run |ssh: not found",
+            "Git/OpenSSH feature or executable unavailable; check the installed tools and selected SSH executable",
+        ),
+        (
+            "cannot lock ref|could not lock config file|another git process seems to be running",
+            "Git could not acquire a lock; check for another writer or a stale lock",
+        ),
+        (
+            "permission denied|access is denied|operation not permitted|dubious ownership|bad owner or permissions",
+            "permission denied; check local store ownership or the remote repository permissions",
+        ),
+        (
+            "could not resolve host|connection refused|connection timed out|connection reset|failed to connect|network is unreachable",
+            "Git transport connection failed; check network, DNS and the configured host",
+        ),
+        ("could not read from remote repository", REPO),
+    ];
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    HINTS
+        .iter()
+        .find_map(|(needles, hint)| {
+            needles
+                .split('|')
+                .any(|needle| message.contains(needle))
+                .then_some(*hint)
+        })
+        .or_else(|| {
+            message
+                .lines()
+                .any(|line| {
+                    line.starts_with("fatal: repository '") && line.ends_with("' not found")
+                })
+                .then_some(REPO)
+        })
+}
+
+fn read_async<T: Send + 'static>(
+    read: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<mpsc::Receiver<io::Result<T>>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        let _ = send.send(read());
+    })?;
+    Ok(receive)
+}
+
+fn finish_read<T>(receiver: mpsc::Receiver<io::Result<T>>, deadline: Instant) -> Result<T> {
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .context("could not finish reading subprocess output in time")?
+        .context("could not read subprocess output")
+}
+
+fn capture(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<Output> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -463,22 +623,32 @@ fn capture(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<(i32, Ve
     let mut child = cmd
         .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("could not launch Git/OpenSSH subprocess")?;
     let stdout = child.stdout.take().expect("stdout was piped");
-    let (send, receive) = mpsc::sync_channel(1);
-    if let Err(e) = thread::Builder::new().spawn(move || {
-        let mut buf = Vec::new();
-        let result = stdout
-            .take(IO_LIMIT as u64 + 1)
-            .read_to_end(&mut buf)
-            .map(|_| buf);
-        let _ = send.send(result);
-    }) {
-        stop_child(&mut child);
-        return Err(e).context("could not read subprocess output");
-    }
+    let mut stderr = child.stderr.take().expect("stderr was piped");
+    let readers = (|| -> io::Result<_> {
+        let stdout = read_async(move || {
+            let mut buf = Vec::new();
+            stdout.take(IO_LIMIT as u64 + 1).read_to_end(&mut buf)?;
+            Ok(buf)
+        })?;
+        let hint = read_async(move || {
+            let mut sample = Vec::new();
+            stderr
+                .by_ref()
+                .take(DIAGNOSTIC_LIMIT)
+                .read_to_end(&mut sample)?;
+            // Drain excess stderr rather than stall or break a valid transfer.
+            io::copy(&mut stderr, &mut io::sink())?;
+            Ok(diagnostic(&sample))
+        })?;
+        Ok((stdout, hint))
+    })();
+    let (stdout, hint) = readers
+        .inspect_err(|_| stop_child(&mut child))
+        .context("could not start subprocess output readers")?;
     let status = match child.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Some(status)) => status,
         Ok(None) => {
@@ -490,18 +660,16 @@ fn capture(mut cmd: Command, stdin: Stdio, timeout: Duration) -> Result<(i32, Ve
             return Err(e).context("could not wait for Git/OpenSSH subprocess");
         }
     };
-    // A descendant may have inherited stdout. Do not block indefinitely on it.
-    let output = receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .context("could not finish reading subprocess output in time")?
-        .context("could not read subprocess output")?;
-    ensure!(output.len() <= IO_LIMIT, "subprocess output exceeds limit");
-    Ok((
-        status
+    // A descendant may have inherited a pipe. Do not block indefinitely on it.
+    let stdout = finish_read(stdout, deadline)?;
+    ensure!(stdout.len() <= IO_LIMIT, "subprocess output exceeds limit");
+    Ok(Output {
+        code: status
             .code()
             .context("Git/OpenSSH subprocess terminated abnormally")?,
-        output,
-    ))
+        stdout,
+        hint: finish_read(hint, deadline)?,
+    })
 }
 
 fn stop_child(child: &mut Child) {
@@ -551,6 +719,38 @@ fn run_cleanup(mut cmd: Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_report_only_public_hints() {
+        for (raw, expected) in [
+            (
+                "synthetic-secret: Permission denied (publickey).",
+                "SSH authentication failed",
+            ),
+            (
+                "Host key verification failed.\nremote: synthetic-secret",
+                "verify the host key independently",
+            ),
+            (
+                "ssh: synthetic-secret: Connection refused\nfatal: Could not read from remote repository.",
+                "transport connection failed",
+            ),
+            (
+                " ! [remote rejected] synthetic-secret (pre-receive hook declined)",
+                "remote rejected the push",
+            ),
+            ("unrecognized synthetic-secret", "git fetch failed (exit 1)"),
+        ] {
+            let output = Output {
+                code: 1,
+                stdout: vec![],
+                hint: diagnostic(raw.as_bytes()),
+            };
+            let error = output.success("git fetch").unwrap_err().to_string();
+            assert!(error.contains(expected));
+            assert!(!error.contains("synthetic-secret"));
+        }
+    }
 
     #[test]
     #[ignore = "requires Git and OpenSSH with hybrid signature support"]
