@@ -263,23 +263,32 @@ impl Git {
                 && !url.chars().any(char::is_control),
             "invalid repository URL"
         );
-        let remote = if url.starts_with("git@")
-            || url.starts_with("ssh://")
-            || url.starts_with("https://")
-        {
+        let remote = if url.starts_with("git@") || url.starts_with("ssh://") {
             ensure!(
                 !url.chars().any(char::is_whitespace) && !url.contains("::") && !url.contains('\\'),
                 "invalid Git URL"
             );
-            if let Some((scheme, rest)) = url.split_once("://") {
-                let host = rest.split('/').next().unwrap_or_default();
+            if let Some(rest) = url.strip_prefix("ssh://") {
+                let (host, path) = rest
+                    .split_once('/')
+                    .context("missing SSH repository path")?;
                 ensure!(
                     !host.is_empty()
                         && !host.starts_with('-')
-                        && (!host.contains('@')
-                            || (scheme == "ssh"
-                                && !host.split('@').next().unwrap_or_default().contains(':'))),
-                    "do not embed credentials in URLs"
+                        && !path.is_empty()
+                        && host
+                            .split_once('@')
+                            .is_none_or(|(user, addr)| !user.is_empty()
+                                && !user.contains(':')
+                                && !addr.is_empty()
+                                && !addr.contains('@')),
+                    "invalid SSH URL; never embed credentials"
+                );
+            } else {
+                let (host, path) = url[4..].split_once(':').context("expected git@host:path")?;
+                ensure!(
+                    !host.is_empty() && !host.contains(['/', '@']) && !path.is_empty(),
+                    "expected git@host:path"
                 );
             }
             url.to_owned()
@@ -289,7 +298,9 @@ impl Git {
                 .context("non-UTF-8 path")?
                 .to_owned()
         } else {
-            bail!("use a private SSH or HTTPS Git URL or a local bare repository directory")
+            bail!(
+                "use git@host:path, ssh://host/path or a local repository directory; private HTTPS credentials are not loaded"
+            )
         };
         self.init()?;
         self.run(&["config", "remote.origin.url", &remote], &[])?;

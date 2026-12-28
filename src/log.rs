@@ -90,6 +90,7 @@ impl Git {
             self.run(
                 &[
                     "fetch",
+                    "--no-filter",
                     "--no-write-fetch-head",
                     "--no-tags",
                     "--no-auto-maintenance",
@@ -102,7 +103,8 @@ impl Git {
         }
         ensure!(
             self.str_out(&["cat-file", "-t", id])? == "blob"
-                && self.str_out(&["cat-file", "-s", id])?.parse::<usize>()? <= 5 * 1024 * 1024,
+                && self.str_out(&["cat-file", "-s", id])?.parse::<usize>()?
+                    <= mail::MAX_FILE_CIPHER,
             "not a permitted attachment"
         );
         self.run(&["cat-file", "blob", id], &[])
@@ -273,10 +275,11 @@ impl State {
             oid(&id) && g.event(&id)?.is_some(),
             "invalid or oversized candidate"
         );
-        let signer = target.as_ref().map_or_else(
-            || Ok::<_, anyhow::Error>("admin".to_owned()),
-            |_| Ok(me.active(self)?.short()),
-        )?;
+        let signer = if target.is_some() {
+            me.active(self)?.short()
+        } else {
+            "admin".to_owned()
+        };
         ensure!(
             g.verify(&id, &self.roster.allowed(&self.pin.admin))?
                 .as_deref()
@@ -305,28 +308,31 @@ impl State {
         for attempt in 0..4 {
             let p = self.pending.clone().context("no pending operation")?;
             let spec = format!("{}:{MAIN}", p.id);
-            if g.status(&["push", "--quiet", "--no-verify", "origin", &spec])?
-                .0
-                == 0
-            {
-                self.advance(g, me, &p.id)?;
-                self.save(g)?;
-                forget(g, &p.id);
-                return Ok(p.id);
-            }
+            let failure = match g.run(&["push", "--quiet", "--no-verify", "origin", &spec], &[]) {
+                Ok(_) => {
+                    self.advance(g, me, &p.id)?;
+                    self.save(g)?;
+                    forget(g, &p.id);
+                    return Ok(p.id);
+                }
+                Err(e) => e,
+            };
             self.fetch(g, me, false)
-                .context("push unconfirmed; run sync to recover")?;
+                .with_context(|| format!("push unconfirmed ({failure:#}); run sync to recover"))?;
             if self.pending.is_none() {
                 forget(g, &p.id);
                 return Ok(p.id);
             }
             if self.tip == p.parent {
-                bail!("push rejected or unconfirmed; operation retained, retry with sync");
+                return Err(failure)
+                    .context("push unconfirmed; operation retained, retry with sync");
             }
             self.rebase(g, me, p)?;
-            sleep(Duration::from_millis(
-                80 * (1 << attempt) + u64::from(std::process::id() % 97),
-            ));
+            if attempt < 3 {
+                sleep(Duration::from_millis(
+                    80 * (1 << attempt) + u64::from(std::process::id() % 97),
+                ));
+            }
         }
         bail!("busy mailbox; retry with sync")
     }

@@ -12,7 +12,7 @@ use roster::Card;
 use serde_json::json;
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
 };
 use store::{Bootstrap, Identity, State, write_file};
@@ -32,9 +32,8 @@ struct Cli {
 }
 #[derive(Args)]
 struct Content {
-    /// UTF-8 text file, or - for standard input (up to 64 KiB).
-    #[arg(default_value = "-")]
-    input: PathBuf,
+    /// Text file or - for stdin (default). Omit for a captionless file at a terminal.
+    input: Option<PathBuf>,
     /// Include a single regular file up to 4 MiB.
     #[arg(long)]
     attach: Option<PathBuf>,
@@ -172,8 +171,13 @@ fn send(
 ) -> Result<()> {
     let from = me.active(s)?.id();
     let target = s.address(to)?.clone();
-    let text = String::from_utf8(input(&content.input, mail::MAX_TEXT, true)?)
-        .context("expected UTF-8 message text")?;
+    let text = if content.input.is_none() && content.attach.is_some() && io::stdin().is_terminal() {
+        String::new()
+    } else {
+        let path = content.input.as_deref().unwrap_or(Path::new("-"));
+        String::from_utf8(input(path, mail::MAX_TEXT, true)?)
+            .context("expected UTF-8 message text")?
+    };
     let (file, tree) = if let Some(path) = content.attach {
         let name = path
             .file_name()

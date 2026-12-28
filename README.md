@@ -12,7 +12,7 @@ Use recent Git (2.49 or newer recommended), OpenSSH **10.6+** with `ssh-mldsa44-
 cargo install --path . --locked
 ```
 
-On Windows use a current Git for Windows with the bundled OpenSSH tools. On macOS install `git` and `openssh` with Homebrew and put their `bin` directories first on PATH. To select a specific signing tool set `TMSG_SSH_KEYGEN` to the full path to `ssh-keygen`. There is no fallback to legacy keys. Git transport authentication is separate from message signing. The client ignores global Git configuration and disables interactive prompts; use SSH with an already verified host, e.g. a dedicated SSH configuration entry and repo-only key. Do not put credentials in URLs.
+On Windows use a current Git for Windows with the bundled OpenSSH tools. On macOS install `git` and `openssh` with Homebrew and put their `bin` directories first on PATH. To select a specific signing tool set `TMSG_SSH_KEYGEN` to the full path to `ssh-keygen`. There is no fallback to legacy keys. Git transport authentication is separate from message signing. The client ignores global Git configuration and disables interactive prompts; use SSH with an already verified host, e.g. a dedicated SSH configuration entry and repo-only key. Use `git@alias:path`, `ssh://alias/path` or a local bare path. Private HTTPS credential helpers are not loaded. Do not put credentials in URLs.
 
 ## First mailbox
 
@@ -38,7 +38,7 @@ tmsg --home second sync
 tmsg --home second inbox --json
 ```
 
-`--home` defaults to the platform's local data directory under `tiny-messages`; `TMSG_HOME` overrides it. Use a new private directory per identity and mailbox. Do **not** sync it, commit it or share it with other users: it includes unencrypted private keys. Protect it with user permissions and disk encryption. Use UTF-8 for stdin and public files (on Windows use PowerShell 7 or a byte-preserving pipe).
+`--home` defaults to the platform's local data directory under `tiny-messages`; `TMSG_HOME` overrides it. Use a new private directory per identity and mailbox. Do **not** sync it, commit it or share it with other users: it includes unencrypted private keys. Protect it with user permissions and disk encryption. On Windows, use a directory with a user-only ACL. If key generation was interrupted in a brand-new home before enrollment, start with a fresh home rather than substituting a key. Use UTF-8 for stdin and public files (on Windows use PowerShell 7 or a byte-preserving pipe).
 
 ## Everyday use
 
@@ -56,7 +56,7 @@ tmsg sync --rescan                   # rebuild the inbox, retaining acknowledgem
 
 Use the 16 lowercase hex digits from `device`/`members` or `repo-url#fingerprint`. Every send fetches first. It prints the full published commit ID, not proof of receipt. If a push is interrupted, run `sync` before composing another message. A confirmed push may already have landed. Competing writers retry with the same encrypted payload on the new parent. This does not make external side effects exactly-once.
 
-`inbox --json` returns an array of `{id, from, reply, text, file, unread}`; `reply` and `file` may be null. Up to 65,536 UTF-8 bytes of text and one optional 4 MiB file. Use an empty input file to send a file with no caption. The original filename is display data, not a save path. Choose a fresh path under a trusted directory. The sender has no automatic plaintext archive.
+`inbox --json` returns an array of `{id, from, reply, text, file, unread}`; `reply` and `file` may be null. Up to 65,536 UTF-8 bytes of text and one optional 4 MiB file. At an interactive terminal omit the input argument with `--attach` to send a file without a caption; use `-` to read a caption from stdin. The original filename is display data, not a save path. Choose a fresh path under a trusted directory. The sender has no automatic plaintext archive.
 
 ## What Git sees
 
