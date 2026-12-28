@@ -409,7 +409,8 @@ where
             continue;
         }
 
-        // Unbounded server mode: handle each connection concurrently, bounded by semaphore per stream.
+        // Unbounded server mode: reap finished connection tasks so long-running `serve` never leaks.
+        while tasks.try_join_next().is_some() {}
         let sem_c = sem.clone();
         let handler_c = handler.clone();
         tasks.spawn(async move {
