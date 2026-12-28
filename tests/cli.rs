@@ -103,6 +103,14 @@ impl Mailbox {
         cli
     }
 
+    fn hc(&self, home: &str, address: &str) -> Command {
+        let mut cli = self.command(env!("CARGO_BIN_EXE_hc-tmsg"));
+        cli.env("TMSG_HOME", self.root.path().join(home))
+            .env("HC_TERMINAL_ID", "not a terminal ID") // Explicit addresses ignore HC.
+            .args(["--as", address]);
+        cli
+    }
+
     fn device(&self, home: &str) -> Enrollment {
         let row = text(self.cli(home).arg("device"), b"");
         let fields: Vec<_> = row.split_ascii_whitespace().collect();
@@ -215,8 +223,13 @@ impl Mailbox {
         if all {
             cli.arg("--all");
         }
-        serde_json::from_slice(&ok(&mut cli, b"")).unwrap()
+        inbox_json(&mut cli)
     }
+}
+
+#[track_caller]
+fn inbox_json(command: &mut Command) -> Vec<Value> {
+    serde_json::from_slice(&ok(command, b"")).unwrap()
 }
 
 fn run(command: &mut Command, input: &[u8]) -> Output {
@@ -521,4 +534,125 @@ fn drops_pending_mail_when_its_target_is_removed() {
     assert_eq!(mailbox.head(), removed);
     mailbox.sync("bob");
     assert!(mailbox.inbox("bob", false).is_empty());
+}
+
+#[test]
+#[ignore = "requires Git and OpenSSH 10.6+"]
+fn hc_routes_filter_mail_and_scope_actions() {
+    let mailbox = Mailbox::new();
+    let (alice, bob) = mailbox.joined_pair();
+    let alice_addr = format!("{}/0123456789abcdef", alice.fp);
+    let bob_addr = format!("{}/1111111111111111", bob.fp);
+    let other_addr = format!("{}/2222222222222222", bob.fp);
+    let alice_hc = || mailbox.hc("alice", &alice_addr);
+    let bob_hc = || mailbox.hc("bob", &bob_addr);
+    let other_hc = || mailbox.hc("bob", &other_addr);
+
+    let plain = "ordinary tmsg mail\n";
+    let plain_id = oid(&mut mailbox.send("alice", &bob.fp), plain.as_bytes());
+    let name = "routed fixture 猫.bin";
+    let binary = b"\x00\xff\x01 routed attachment\n";
+    let file = mailbox.root.path().join(name);
+    fs::write(&file, binary).unwrap();
+    let caption = "\nfixture caption: π 📨\t\0\x1b[0m\r\n";
+    let id = oid(
+        alice_hc()
+            .args(["send", &bob_addr, "-", "--attach"])
+            .arg(&file),
+        caption.as_bytes(),
+    );
+    assert_eq!(mailbox.head(), id);
+    let other_text = "mail for the other route";
+    let other_id = oid(
+        alice_hc().args(["send", &other_addr, "-"]),
+        other_text.as_bytes(),
+    );
+
+    let mut expected = json!({
+        "id": id, "from": alice_addr, "text": caption, "reply": null, "unread": true,
+        "file": {"name": name, "bytes": binary.len(), "sha256": hex::encode(Sha256::digest(binary))},
+    });
+    let other_item = json!({
+        "id": other_id, "from": alice_addr, "text": other_text, "reply": null,
+        "file": null, "unread": true,
+    });
+    assert_eq!(
+        inbox_json(bob_hc().args(["wait", "--timeout", "1", "--json"])),
+        [expected.clone()]
+    );
+    assert_eq!(
+        inbox_json(other_hc().args(["inbox", "--json", "--all"])),
+        std::slice::from_ref(&other_item)
+    );
+
+    let saved = mailbox.root.path().join("routed download.bin");
+    reject(other_hc().args(["ack", &id]), b"");
+    reject(other_hc().args(["save", &id, "--out"]).arg(&saved), b"");
+    assert!(!saved.exists());
+    reject(other_hc().args(["reply", &id, "-"]), b"wrong route");
+    reject(bob_hc().args(["ack", &plain_id]), b"");
+    assert_eq!(mailbox.head(), other_id);
+    assert_eq!(
+        inbox_json(bob_hc().args(["inbox", "--json"])),
+        [expected.clone()]
+    );
+    ok(bob_hc().args(["save", &id, "--out"]).arg(&saved), b"");
+    assert_eq!(fs::read(&saved).unwrap(), binary);
+
+    let answer = "routed reply\n";
+    let reply = oid(bob_hc().args(["reply", &id, "-"]), answer.as_bytes());
+    assert_eq!(mailbox.head(), reply);
+    assert_eq!(
+        inbox_json(alice_hc().args(["wait", "--timeout", "1", "--json"])),
+        [json!({
+            "id": reply, "from": bob_addr, "text": answer, "reply": id, "file": null, "unread": true,
+        })]
+    );
+
+    ok(bob_hc().args(["ack", &id]), b"");
+    assert!(inbox_json(bob_hc().args(["inbox", "--json"])).is_empty());
+    expected["unread"] = json!(false);
+    assert_eq!(
+        inbox_json(bob_hc().args(["inbox", "--json", "--all"])),
+        [expected]
+    );
+    assert_eq!(
+        inbox_json(other_hc().args(["inbox", "--json"])),
+        [other_item]
+    );
+    assert!(mailbox.inbox("bob", false).contains(&json!({
+        "id": plain_id, "from": alice.fp, "text": plain, "reply": null, "file": null, "unread": true,
+    })));
+}
+
+#[test]
+#[ignore = "requires Git and OpenSSH 10.6+"]
+fn hc_explicit_address_must_be_valid_and_match_the_device() {
+    let mailbox = Mailbox::new();
+    let (alice, bob) = mailbox.joined_pair();
+    let route = "0123456789abcdef";
+    let alice_addr = format!("{}/{route}", alice.fp);
+    let bob_addr = format!("{}/{route}", bob.fp);
+    assert_eq!(
+        text(mailbox.hc("alice", &alice_addr).arg("addr"), b"").trim(),
+        alice_addr
+    );
+
+    for bad in [
+        alice.fp.clone(),
+        format!("{}/123", alice.fp),
+        format!("{}/g123456789abcdef", alice.fp),
+        format!("abcd/{route}"),
+        bob_addr.clone(),
+    ] {
+        reject(mailbox.hc("alice", &bad).arg("addr"), b"");
+    }
+    let head = mailbox.head();
+    reject(
+        mailbox
+            .hc("alice", &bob_addr)
+            .args(["send", &bob_addr, "-"]),
+        b"mismatched sender",
+    );
+    assert_eq!(mailbox.head(), head);
 }

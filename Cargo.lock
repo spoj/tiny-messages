@@ -1591,13 +1591,14 @@ dependencies = [
 
 [[package]]
 name = "tiny-messages"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "age",
  "anyhow",
  "base64 0.22.1",
  "clap",
  "dirs",
+ "getrandom",
  "hex",
  "serde",
  "serde_json",

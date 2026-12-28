@@ -58,6 +58,30 @@ Use the 16 lowercase hex digits from `device`/`members` or `repo-url#fingerprint
 
 `inbox --json` returns an array of `{id, from, reply, text, file, unread}`; `reply` and `file` may be null. Up to 65,536 UTF-8 bytes of text and one optional 4 MiB file. At an interactive terminal omit the input argument with `--attach` to send a file without a caption; use `-` to read a caption from stdin. The original filename is display data, not a save path. Choose a fresh path under a trusted directory. The sender has no automatic plaintext archive.
 
+## HC terminals (optional)
+
+`hc-tmsg` is a separate Rust companion for Herdr Core. It runs the installed `hc` and `tmsg` CLIs directly. Install both on PATH; a sibling `tmsg` next to `hc-tmsg` takes priority. No server, per-terminal enrollment, harness plugin or automatic input. Use an existing, joined device profile.
+
+```sh
+hc-tmsg pi                           # start a local terminal; attach when interactive
+hc-tmsg --bg --name reviewer pi      # print HC ID and device/route
+hc-tmsg --term reviewer addr         # look up a terminal from outside
+hc-tmsg here                         # bind the current HC terminal instead of launching
+hc-tmsg addr                         # print your return address
+printf 'Review ready?' | hc-tmsg send <device>/<route> -
+hc-tmsg wait --timeout 180 --json    # return unread messages on this route only
+hc-tmsg reply <id> note.txt --attach report.pdf
+hc-tmsg save <id> --out new.pdf
+hc-tmsg ack <id>
+hc-tmsg inbox --sync                 # fetch once; omit --sync to read locally
+```
+
+Use `--` before a program whose name collides with a subcommand. `--bg --json` returns the HC launch object with a `tmsg` address. The device fingerprint and random route each have 16 lowercase hex digits. Use `hc-tmsg --route <route> pi` to resume a previous address, or `hc-tmsg --as <device>/<route> inbox` without a running terminal. Avoid reusing a route in multiple sessions. The address and any explicit profile path are local HC labels, not secrets. `--home` and `TMSG_HOME` select the device; conflicting device fingerprints are rejected.
+
+`wait` reads locally first, then fetches while waiting, with ten seconds between checks. It stops starting new checks after the timeout (exit 124); an in-flight sync can finish later. It never acknowledges, downloads files or pastes anything into a terminal. An agent can run it as a background task when expecting a reply.
+
+Routing is a convention **inside** encrypted text: `hc-tmsg/1 FROM_ROUTE TO_ROUTE` followed by LF and up to 65,492 UTF-8 bytes. The verified device, not a name in text, supplies the sender fingerprint. Use `hc-tmsg` on both ends for routed replies. Ordinary `tmsg` sees the whole device inbox, including the routing line. Routes are filters, not separate keys, permissions or proof of which process sent something. Acknowledgements are shared within the device profile. No HC or Tiny Messages command runs received content.
+
 ## What Git sees
 
 - An admin signs complete replacement rosters. Each LF-terminated row is `fingerprint ssh-mldsa44-ed25519 public-key-base64 age1pq1…`. A device address is the first eight bytes of SHA-256 of its binary SSH signing public key, in hex. Full keys and digests determine authorization. No aliases or key reassignment. Up to 24 active devices.
@@ -69,6 +93,6 @@ Use `tmsg --home owner remove <fingerprint>` and separately revoke Git access to
 
 ## Test
 
-`cargo test --locked` runs the library-level tests. With the Git and SSH prerequisites above, run `cargo test --locked --test cli -- --include-ignored` for the temporary local mailbox tests. `cargo test --locked -- --include-ignored` also tests interoperability with the official `age` 1.4+ CLI.
+`cargo test --locked` runs the library-level tests. With the Git and SSH prerequisites above, run `cargo test --locked --test cli -- --include-ignored` for the temporary local mailbox tests. `cargo test --locked -- --include-ignored` also tests interoperability with the official `age` 1.4+ CLI. To exercise the launcher against a local HC installation, run `cargo build` and `bash tests/hc-smoke.sh` (isolated HC session and disposable Git mailbox).
 
 MIT licensed.
