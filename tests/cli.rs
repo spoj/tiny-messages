@@ -90,6 +90,13 @@ impl Mailbox {
         git
     }
 
+    fn local_git(&self, home: &str) -> Command {
+        let mut git = self.command("git");
+        git.args(["--no-lazy-fetch", "-C"])
+            .arg(self.root.path().join(home).join("store.git"));
+        git
+    }
+
     fn cli(&self, home: &str) -> Command {
         let mut cli = self.command(env!("CARGO_BIN_EXE_tmsg"));
         cli.env("TMSG_HOME", self.root.path().join(home));
@@ -112,6 +119,17 @@ impl Mailbox {
         ok(self.cli("admin").args(["admit", "-"]), card.row.as_bytes());
     }
 
+    fn joined_pair(&self) -> (Enrollment, Enrollment) {
+        let alice = self.device("alice");
+        let bob = self.device("bob");
+        self.admit(&alice);
+        self.admit(&bob);
+        let bootstrap = self.bootstrap();
+        ok(self.join("alice").arg("-"), &bootstrap);
+        ok(self.join("bob").arg("-"), &bootstrap);
+        (alice, bob)
+    }
+
     fn bootstrap(&self) -> Vec<u8> {
         ok(self.cli("admin").arg("bootstrap"), b"")
     }
@@ -126,6 +144,31 @@ impl Mailbox {
         let mut cli = self.cli(home);
         cli.args(["send", to, "-"]);
         cli
+    }
+
+    fn state_path(&self, home: &str) -> PathBuf {
+        self.root.path().join(home).join("state.json")
+    }
+
+    fn state(&self, home: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.state_path(home)).unwrap()).unwrap()
+    }
+
+    fn stall_send(&self, home: &str, to: &str, body: &[u8]) -> String {
+        // Refuse the push, but leave upload-pack free to serve the existing main.
+        let parent = self.head();
+        ok(self.git().args(["config", "receive.hideRefs", MAIN]), b"");
+        reject(&mut self.send(home, to), body);
+        ok(
+            self.git().args(["config", "--unset", "receive.hideRefs"]),
+            b"",
+        );
+        assert_eq!(self.head(), parent);
+        let state = self.state(home);
+        assert_eq!(state["pending"]["parent"], parent);
+        let id = state["pending"]["id"].as_str().unwrap();
+        assert_hex(id, 40);
+        id.to_owned()
     }
 
     fn head(&self) -> String {
@@ -256,7 +299,7 @@ fn encrypted_mail_reply_attachment_and_ack() {
     ok(mailbox.join("alice").arg("-"), &bootstrap);
     ok(mailbox.join("bob").arg(trust_file), b"");
 
-    let name = "fixture attachment.bin";
+    let name = "fixture 猫.bin";
     let binary = b"\x00\xff\x01 fixture bytes\n";
     let file = mailbox.root.path().join(name);
     fs::write(&file, binary).unwrap();
@@ -275,13 +318,14 @@ fn encrypted_mail_reply_attachment_and_ack() {
         text(mailbox.git().args(["ls-tree", "--name-only", &id]), b"").trim(),
         "attachment.age"
     );
-    let blob = ok(
+    let blob = oid(
         mailbox
             .git()
-            .args(["cat-file", "blob", &format!("{id}:attachment.age")]),
+            .args(["rev-parse", &format!("{id}:attachment.age")]),
         b"",
     );
-    assert!(!contains(&blob, binary));
+    let cipher = ok(mailbox.git().args(["cat-file", "blob", &blob]), b"");
+    assert!(!contains(&cipher, binary));
 
     mailbox.sync("bob");
     let mut expected = json!({
@@ -289,6 +333,19 @@ fn encrypted_mail_reply_attachment_and_ack() {
         "file": {"name": name, "bytes": binary.len(), "sha256": hex::encode(Sha256::digest(binary))},
     });
     assert_eq!(mailbox.inbox("bob", false), [expected.clone()]);
+    ok(mailbox.cli("bob").args(["ack", &id]), b"");
+    ok(mailbox.cli("bob").args(["sync", "--rescan"]), b"");
+    assert_eq!(mailbox.head(), id);
+    assert!(mailbox.inbox("bob", false).is_empty());
+    expected["unread"] = json!(false);
+    assert_eq!(mailbox.inbox("bob", true), [expected]);
+
+    // The reader has the commit, but has not downloaded its attachment.
+    ok(mailbox.local_git("bob").args(["cat-file", "-e", &id]), b"");
+    reject(
+        mailbox.local_git("bob").args(["cat-file", "-e", &blob]),
+        b"",
+    );
     let saved = mailbox.root.path().join("download.bin");
     let mut save = mailbox.cli("bob");
     save.args(["save", &id, "--out"]).arg(&saved);
@@ -297,13 +354,6 @@ fn encrypted_mail_reply_attachment_and_ack() {
     fs::write(&saved, b"leave alone").unwrap();
     reject(&mut save, b"");
     assert_eq!(fs::read(saved).unwrap(), b"leave alone");
-
-    ok(mailbox.cli("bob").args(["ack", &id]), b"");
-    mailbox.sync("bob");
-    assert_eq!(mailbox.head(), id);
-    assert!(mailbox.inbox("bob", false).is_empty());
-    expected["unread"] = json!(false);
-    assert_eq!(mailbox.inbox("bob", true), [expected]);
 
     let answer = "fixture reply\n";
     let reply = oid(
@@ -324,14 +374,7 @@ fn encrypted_mail_reply_attachment_and_ack() {
 #[ignore = "requires Git and OpenSSH 10.6+"]
 fn ignores_unsigned_roster_and_preserves_mail_from_removed_device() {
     let mailbox = Mailbox::new();
-    let alice = mailbox.device("alice");
-    let bob = mailbox.device("bob");
-    mailbox.admit(&alice);
-    mailbox.admit(&bob);
-    let bootstrap = mailbox.bootstrap();
-    ok(mailbox.join("alice").arg("-"), &bootstrap);
-    ok(mailbox.join("bob").arg("-"), &bootstrap);
-
+    let (alice, bob) = mailbox.joined_pair();
     let mut send = mailbox.send("bob", &alice.fp);
     let before = oid(&mut send, b"before unsigned fixture");
     mailbox.append_unsigned(&alice.row); // A syntactically valid roster removing Bob.
@@ -384,4 +427,98 @@ fn rejects_wrong_genesis_and_rewind_after_trusting_newer_history() {
     assert_eq!(mailbox.members("alice"), alice.fp);
     mailbox.move_main(&genesis, &admitted);
     mailbox.sync("alice");
+}
+
+#[test]
+#[ignore = "requires Git and OpenSSH 10.6+"]
+fn recovers_lost_push_ack_after_a_successor_lands() {
+    let mailbox = Mailbox::new();
+    let (alice, bob) = mailbox.joined_pair();
+    let parent = mailbox.head();
+    let sent = mailbox.stall_send("alice", &bob.fp, b"already delivered");
+    let state = mailbox.state_path("alice");
+    let snapshot = fs::read(&state).unwrap();
+    assert_eq!(oid(mailbox.cli("alice").arg("sync"), b""), sent);
+    let successor = oid(&mut mailbox.send("bob", &alice.fp), b"later mail");
+
+    // Replay the durable state from before Alice knew that her push landed.
+    let proposal_ref = format!("refs/tmsg/proposals/{sent}");
+    ok(
+        mailbox
+            .local_git("alice")
+            .args(["update-ref", &proposal_ref, &sent]),
+        b"",
+    );
+    ok(
+        mailbox
+            .local_git("alice")
+            .args(["update-ref", "refs/tmsg/accepted", &parent]),
+        b"",
+    );
+    fs::write(state, snapshot).unwrap();
+    assert_eq!(oid(mailbox.cli("alice").arg("sync"), b""), sent);
+    assert_eq!(mailbox.head(), successor);
+    let inbox = mailbox.inbox("alice", false);
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["id"], successor);
+    assert!(mailbox.state("alice")["pending"].is_null());
+}
+
+#[test]
+#[ignore = "requires Git and OpenSSH 10.6+"]
+fn rebases_pending_mail_without_reencrypting() {
+    let mailbox = Mailbox::new();
+    let (alice, bob) = mailbox.joined_pair();
+    let body = "pending fixture mail";
+    let pending = mailbox.stall_send("alice", &bob.fp, body.as_bytes());
+    let wire = ok(
+        mailbox
+            .local_git("alice")
+            .args(["show", "-s", "--format=%B", &pending]),
+        b"",
+    );
+    let winner = oid(&mut mailbox.send("bob", &alice.fp), b"competing mail");
+    let landed = oid(mailbox.cli("alice").arg("sync"), b"");
+
+    assert_ne!(landed, pending);
+    assert_eq!(mailbox.head(), landed);
+    assert_eq!(
+        oid(
+            mailbox.git().args(["rev-parse", &format!("{landed}^")]),
+            b""
+        ),
+        winner
+    );
+    assert_eq!(
+        ok(
+            mailbox.git().args(["show", "-s", "--format=%B", &landed]),
+            b""
+        ),
+        wire
+    );
+    mailbox.sync("bob");
+    assert_eq!(
+        mailbox.inbox("bob", false),
+        [json!({
+            "id": landed, "from": alice.fp, "text": body, "reply": null, "file": null, "unread": true,
+        })]
+    );
+}
+
+#[test]
+#[ignore = "requires Git and OpenSSH 10.6+"]
+fn drops_pending_mail_when_its_target_is_removed() {
+    let mailbox = Mailbox::new();
+    let (alice, bob) = mailbox.joined_pair();
+    mailbox.stall_send("alice", &bob.fp, b"must not land after removal");
+    ok(mailbox.cli("admin").args(["remove", &bob.fp]), b"");
+    let removed = mailbox.head();
+
+    reject(mailbox.cli("alice").arg("sync"), b"");
+    assert!(mailbox.state("alice")["pending"].is_null());
+    assert_eq!(mailbox.members("alice"), alice.fp);
+    mailbox.sync("alice");
+    assert_eq!(mailbox.head(), removed);
+    mailbox.sync("bob");
+    assert!(mailbox.inbox("bob", false).is_empty());
 }
