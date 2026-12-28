@@ -1,0 +1,45 @@
+name: Build and test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x64, suffix: '' }
+          - { os: macos-latest, name: macos-arm64, suffix: '' }
+          - { os: windows-latest, name: windows-x64, suffix: '.exe' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Test Git for Windows with hybrid SSH signing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $git = Join-Path $env:RUNNER_TEMP git-portable
+          $pkg = Join-Path $env:RUNNER_TEMP git.7z.exe
+          Invoke-WebRequest 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe' -OutFile $pkg
+          if ((Get-FileHash $pkg).Hash -ne '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391') { throw 'Git archive mismatch' }
+          7z x -y "-o$git" $pkg | Out-Null
+          if ($LASTEXITCODE) { throw 'Cannot extract Git' }
+          $env:PATH = "$git\cmd;$env:PATH"
+          cargo test --locked --release --test cli -- --include-ignored
+      - name: Test macOS with Homebrew SSH signing
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssh git
+          export PATH="$(brew --prefix openssh)/bin:$(brew --prefix git)/bin:$PATH"
+          cargo test --locked --release --test cli -- --include-ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tmsg-${{ matrix.name }}
+          path: target/release/tmsg${{ matrix.suffix }}
+          if-no-files-found: error
