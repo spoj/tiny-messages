@@ -1,4 +1,5 @@
 use crate::{
+    identity::LocalIdentity,
     peers::{Allowlist, ResolvedTarget},
     wire::{
         ALPN, PROTOCOL_VERSION, RequestHeader, RequestKind, ResponseHeader, read_frame, write_frame,
@@ -6,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, TransportAddr,
     endpoint::{Connection, presets},
 };
 use std::{
@@ -37,22 +38,60 @@ impl RelaySetting {
             }
         }
     }
+
+    /// Return a peer-table relay URL only when the CLI override is an explicit URL (not 'n0'/'none').
+    pub fn peer_relay_override(raw: Option<&str>) -> Option<&str> {
+        raw.filter(|r| {
+            !matches!(
+                r.trim().to_ascii_lowercase().as_str(),
+                "n0" | "default" | "none" | "disabled" | "off"
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct BuiltEndpoint {
-    pub endpoint: Endpoint,
-    pub online_ms: u128,
-    pub home_relay: Option<RelayUrl>,
+    endpoint: Endpoint,
+    online_ms: u128,
+    home_relay: Option<RelayUrl>,
+}
+
+impl BuiltEndpoint {
+    pub fn online_ms(&self) -> u128 {
+        self.online_ms
+    }
+
+    pub fn home_relay(&self) -> Option<&RelayUrl> {
+        self.home_relay.as_ref()
+    }
+
+    pub fn local_addrs(&self) -> Vec<String> {
+        self.endpoint
+            .addr()
+            .ip_addrs()
+            .map(|a| a.to_string())
+            .collect()
+    }
+
+    pub async fn close(self, timeout: Option<Duration>) {
+        match timeout {
+            Some(dur) => {
+                let _ = tokio::time::timeout(dur, self.endpoint.close()).await;
+            }
+            None => self.endpoint.close().await,
+        }
+    }
 }
 
 pub async fn build_endpoint(
-    secret: SecretKey,
+    ident: &LocalIdentity,
     relay: &RelaySetting,
     accept_alpn: bool,
     online_timeout: Duration,
 ) -> Result<BuiltEndpoint> {
     let t0 = Instant::now();
+    let secret = ident.secret().clone();
     let alpns = if accept_alpn {
         vec![ALPN.to_vec()]
     } else {
@@ -98,7 +137,7 @@ pub async fn build_endpoint(
     })
 }
 
-pub fn make_target_addr(target: &ResolvedTarget, direct_addrs: &[SocketAddr]) -> EndpointAddr {
+fn make_target_addr(target: &ResolvedTarget, direct_addrs: &[SocketAddr]) -> EndpointAddr {
     let mut transport: Vec<TransportAddr> = Vec::new();
     if let Some(ref relay) = target.relay {
         transport.push(TransportAddr::Relay(relay.clone()));
@@ -113,7 +152,7 @@ pub fn make_target_addr(target: &ResolvedTarget, direct_addrs: &[SocketAddr]) ->
     }
 }
 
-pub async fn dial_peer(
+async fn dial_peer(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     timeout: Duration,
@@ -154,7 +193,7 @@ pub async fn dial_peer(
     }
 }
 
-pub fn describe_paths(conn: &Connection) -> Vec<String> {
+fn describe_paths(conn: &Connection) -> Vec<String> {
     conn.paths()
         .iter()
         .map(|p| {
@@ -292,7 +331,7 @@ pub struct OutgoingResponse {
 }
 
 pub async fn accept_and_handle<F, Fut>(
-    endpoint: &Endpoint,
+    built: &BuiltEndpoint,
     allowlist: Arc<Allowlist>,
     max_bytes: usize,
     concurrency: usize,
@@ -304,6 +343,7 @@ where
     F: Fn(IncomingRequest) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = OutgoingResponse> + Send + 'static,
 {
+    let endpoint = &built.endpoint;
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut handled: usize = 0;
     let deadline = idle_timeout.map(|d| Instant::now() + d);
@@ -355,8 +395,6 @@ where
             continue;
         };
 
-        // If max_requests is bounded (e.g. `recv` with max=1), handle streams sequentially
-        // so we don't accept extra messages past the cap.
         if let Some(limit) = max_requests {
             let paths = describe_paths(&conn);
             while handled < limit {

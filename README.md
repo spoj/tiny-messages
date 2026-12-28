@@ -3,9 +3,9 @@
 Real-time, post-quantum encrypted 1-to-1 messaging between programs over [Iroh](https://iroh.computer).
 
 - **Per-program identities:** Every program/service/terminal gets its own Ed25519 keypair and Iroh `EndpointId` (many independent programs per machine).
-- **Out-of-band peer table:** Public `{id, relay?, note?}` entries live in a simple JSON file synced via `~/.dotfiles` (or isolated `--peers <file>` paths). Private keys stay strictly local (`0600`) and are never synced.
+- **Out-of-band peer table:** Public `{id, relay?, note?}` entries live in a simple JSON file under `~/.config/tmsg/peers.json` (which you can sync across machines however you like, or override via `--peers <file>` / `TMSG_PEERS`). Private keys stay strictly local (`0600`) and are never synced.
 - **Post-quantum by default:** Built on `iroh 1.7.0` with pure-Rust `tls-ring-ml-kem` (`X25519MLKEM768` hybrid PQ key exchange on peer-to-peer QUIC tunnels, even when relayed). Zero external tools (no OpenSSH, Git, or age binaries).
-- **Direct + HTTPS/443 relay fallback:** Upgrades automatically to direct UDP when NATs allow; falls back transparently to HTTPS/443 relays behind corporate firewalls.
+- **Direct + HTTPS/443 relay fallback:** Upgrades automatically to direct UDP when NATs allow; falls back transparently to HTTPS/443 relays behind restrictive firewalls.
 - **No always-on daemon, no groups:** Start `recv`, `listen`, or `serve` only when a program wants to receive; dial directly with `send`, `call`, or `ping`.
 - **Strict allowlist:** Inbound connections from any `EndpointId` not in the loaded peer table (or `--allow` filter) are rejected immediately at the QUIC handshake boundary.
 
@@ -20,39 +20,37 @@ cargo install --path . --locked
 ## Quick start
 
 ```sh
-# 1. On machine A: create a default identity and register its public ID in dotfiles peers.json
-tmsg init mathk --default --register \
-  --peer-relay https://aps1-1.relay.n0.iroh.link./ \
-  --set-default-relay https://aps1-1.relay.n0.iroh.link./
+# 1. On machine A: create a default identity and register its public ID in ~/.config/tmsg/peers.json
+tmsg init alice --default --register
 
 # 2. Create additional per-program identities on the same machine (distinct EndpointIds)
-tmsg init work-exec --register --peer-relay https://aps1-1.relay.n0.iroh.link./
+tmsg init worker --register
 
-# 3. Sync ~/.dotfiles across machines, then message in real time:
+# 3. Sync ~/.config/tmsg/peers.json across machines, then message in real time:
 # Receiver:
-tmsg recv --as work-exec --allow mathk --json
+tmsg recv --as worker --allow alice --json
 # Sender:
-printf 'build passed' | tmsg send work-exec -
+printf 'build passed' | tmsg send worker -
 ```
 
 ## Peer table (`peers.json`)
 
 Default discovery (when `--peers` / `TMSG_PEERS` is omitted) loads:
 1. `~/.config/tmsg/peers.json` and `~/.config/tmsg/peers.d/*.json`
-2. `~/.dotfiles/.config/tmsg/peers.json` and `~/.dotfiles/.config/tmsg/peers.d/*.json`
+2. The platform config directory (`dirs::config_dir()/tmsg/peers.json` and `peers.d/*.json`, deduplicated)
 3. `<state-dir>/local-peers.json` (machine-local ephemeral identities such as `hc-tmsg` terminals)
 
-When `--peers <file>` (repeatable) or `TMSG_PEERS` is explicitly passed, **only** those files are loaded — keeping isolated trust domains (e.g. separate work or VPS peer tables) strictly separated.
+When `--peers <file>` (repeatable) or `TMSG_PEERS` is explicitly passed, **only** those files are loaded — keeping isolated trust domains strictly separated.
 
 ```json
 {
   "version": 1,
-  "default_relay": "https://aps1-1.relay.n0.iroh.link./",
+  "default_relay": "https://use1-1.relay.n0.iroh.link./",
   "peers": {
-    "mathk": {
+    "alice": {
       "id": "<64-hex EndpointId>",
-      "relay": "https://aps1-1.relay.n0.iroh.link./",
-      "note": "mathk controller"
+      "relay": "https://use1-1.relay.n0.iroh.link./",
+      "note": "alice controller"
     }
   }
 }
@@ -85,7 +83,7 @@ tmsg serve [--allow PEER]... [--concurrency 4] [--exec PROGRAM [-- ARGS...]]
 
 ## HC terminals (`hc-tmsg`)
 
-Each Herdr Core terminal gets its own real Iroh keypair (`hc-<8hex>` or `--as <name>`) registered in `<state-dir>/local-peers.json` (pass `--register` to also publish into synced dotfiles `peers.json`). Messages never become terminal input.
+Each Herdr Core terminal gets its own real Iroh keypair (`hc-<8hex>` or `--as <name>`) registered in `<state-dir>/local-peers.json` (pass `--register` to also publish into `~/.config/tmsg/peers.json`). Messages never become terminal input.
 
 ```sh
 hc-tmsg --bg --name reviewer pi    # launch with a dedicated Iroh EndpointId
@@ -101,7 +99,7 @@ hc-tmsg clean                      # prune stale local hc-* keys for removed ter
 
 ```sh
 cargo test --locked                        # offline unit + end-to-end local Iroh tests
-cargo test --locked -- --include-ignored   # also exercises live aps1-1 relay round-trip
+cargo test --locked -- --include-ignored   # also exercises live n0 relay round-trips
 ```
 
 MIT licensed.

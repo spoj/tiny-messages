@@ -1,4 +1,7 @@
-use crate::identity::{local_peers_path, validate_name};
+use crate::{
+    identity::{ensure_private_dir, validate_name},
+    net::RelaySetting,
+};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, RelayUrl};
 use serde::{Deserialize, Serialize};
@@ -10,13 +13,13 @@ use std::{
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeersFile {
+struct PeersFile {
     #[serde(default = "default_version")]
-    pub version: u8,
+    version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_relay: Option<String>,
+    default_relay: Option<String>,
     #[serde(default)]
-    pub peers: BTreeMap<String, PeerRecord>,
+    peers: BTreeMap<String, PeerRecord>,
 }
 
 fn default_version() -> u8 {
@@ -34,12 +37,12 @@ impl Default for PeersFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PeerRecord {
-    pub id: String,
+struct PeerRecord {
+    id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<String>,
+    relay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
+    note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +63,10 @@ pub struct ResolvedTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct PeerDirectory {
-    pub default_relay: Option<RelayUrl>,
-    pub by_name: BTreeMap<String, PeerInfo>,
-    pub by_id: HashMap<EndpointId, String>,
-    pub loaded_files: Vec<PathBuf>,
+    default_relay: Option<RelayUrl>,
+    by_name: BTreeMap<String, PeerInfo>,
+    by_id: HashMap<EndpointId, String>,
+    loaded_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +208,38 @@ impl PeerDirectory {
         Ok(dir)
     }
 
+    pub fn peers(&self) -> impl Iterator<Item = &PeerInfo> {
+        self.by_name.values()
+    }
+
+    pub fn loaded_files(&self) -> &[PathBuf] {
+        &self.loaded_files
+    }
+
+    pub fn default_relay(&self) -> Option<&RelayUrl> {
+        self.default_relay.as_ref()
+    }
+
+    pub fn resolve_relay(
+        &self,
+        cli_override: Option<&str>,
+        local_name: Option<&str>,
+    ) -> Result<RelaySetting> {
+        if let Some(raw) = cli_override {
+            return RelaySetting::parse(raw);
+        }
+        if let Some(name) = local_name
+            && let Some(info) = self.by_name.get(name)
+            && let Some(ref url) = info.relay
+        {
+            return Ok(RelaySetting::Custom(url.clone()));
+        }
+        if let Some(ref url) = self.default_relay {
+            return Ok(RelaySetting::Custom(url.clone()));
+        }
+        Ok(RelaySetting::DefaultN0)
+    }
+
     pub fn resolve_target(
         &self,
         spec: &str,
@@ -251,22 +286,37 @@ pub fn default_writable_peers_file(explicit_files: &[PathBuf]) -> Result<PathBuf
         return Ok(explicit_files[0].clone());
     }
     if let Some(home) = dirs::home_dir() {
-        let dotfiles = home.join(".dotfiles");
-        let dotfiles_peers = dotfiles.join(".config").join("tmsg").join("peers.json");
-        if dotfiles_peers.exists() || dotfiles.join(".git").exists() {
-            return Ok(dotfiles_peers);
-        }
         return Ok(home.join(".config").join("tmsg").join("peers.json"));
     }
     let cfg = dirs::config_dir().context("could not determine config directory")?;
     Ok(cfg.join("tmsg").join("peers.json"))
 }
 
+fn local_peers_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("local-peers.json")
+}
+
+pub fn register_local_peer(
+    state_dir: &Path,
+    name: &str,
+    id: EndpointId,
+    relay: Option<&str>,
+    note: Option<&str>,
+) -> Result<()> {
+    ensure_private_dir(state_dir)?;
+    let path = local_peers_path(state_dir);
+    upsert_peer(&path, name, id, relay, note, None)
+}
+
+pub fn unregister_local_peer(state_dir: &Path, name: &str) -> Result<bool> {
+    let path = local_peers_path(state_dir);
+    remove_peer(&path, name)
+}
+
 fn discover_default_peer_files(state_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(home) = dirs::home_dir() {
         push_config_root(&mut out, &home.join(".config").join("tmsg"));
-        push_config_root(&mut out, &home.join(".dotfiles").join(".config").join("tmsg"));
     }
     if let Some(cfg) = dirs::config_dir() {
         push_config_root(&mut out, &cfg.join("tmsg"));
@@ -289,7 +339,7 @@ fn push_config_root(out: &mut Vec<PathBuf>, root: &Path) {
     }
 }
 
-pub fn read_peers_file(path: &Path) -> Result<PeersFile> {
+fn read_peers_file(path: &Path) -> Result<PeersFile> {
     let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let parsed: PeersFile =
         serde_json::from_str(&raw).with_context(|| format!("parse JSON {}", path.display()))?;
@@ -302,7 +352,7 @@ pub fn read_peers_file(path: &Path) -> Result<PeersFile> {
     Ok(parsed)
 }
 
-pub fn write_peers_file(path: &Path, file: &PeersFile) -> Result<()> {
+fn write_peers_file(path: &Path, file: &PeersFile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create directory {}", parent.display()))?;
@@ -354,7 +404,7 @@ pub fn upsert_peer(
     relay: Option<&str>,
     note: Option<&str>,
     set_default_relay: Option<&str>,
-) -> Result<PeersFile> {
+) -> Result<()> {
     validate_name(name)?;
     if let Some(r) = relay {
         let _: RelayUrl = r.parse().with_context(|| format!("invalid relay URL '{r}'"))?;
@@ -392,8 +442,7 @@ pub fn upsert_peer(
         },
     );
 
-    write_peers_file(path, &file)?;
-    Ok(file)
+    write_peers_file(path, &file)
 }
 
 pub fn remove_peer(path: &Path, name: &str) -> Result<bool> {
@@ -425,17 +474,17 @@ mod tests {
             &peers_path,
             "alpha",
             a.id(),
-            Some("https://aps1-1.relay.n0.iroh.link./"),
+            Some("https://relay.example.com/"),
             Some("test alpha"),
-            Some("https://aps1-1.relay.n0.iroh.link./"),
+            Some("https://relay.example.com/"),
         )
         .unwrap();
         upsert_peer(&peers_path, "beta", b.id(), None, None, None).unwrap();
 
         let loaded = PeerDirectory::load(std::slice::from_ref(&peers_path), dir.path()).unwrap();
-        assert_eq!(loaded.by_name.len(), 2);
+        assert_eq!(loaded.peers().count(), 2);
         assert_eq!(loaded.name_of(&a.id()), Some("alpha"));
-        assert!(loaded.default_relay.is_some());
+        assert!(loaded.default_relay().is_some());
 
         let allow_all = Allowlist::from_directory(&loaded, &[], false).unwrap();
         assert!(allow_all.is_allowed(&a.id()).is_some());
@@ -447,6 +496,6 @@ mod tests {
 
         assert!(remove_peer(&peers_path, "beta").unwrap());
         let loaded2 = PeerDirectory::load(&[peers_path], dir.path()).unwrap();
-        assert_eq!(loaded2.by_name.len(), 1);
+        assert_eq!(loaded2.peers().count(), 1);
     }
 }

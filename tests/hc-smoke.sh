@@ -21,7 +21,7 @@ cleanup() {
 trap cleanup EXIT
 
 export TMSG_STATE_DIR="$TMP/state"
-export TMSG_RELAY="https://aps1-1.relay.n0.iroh.link./"
+export TMSG_RELAY="${TMSG_RELAY:-n0}"
 
 echo "=== 1. Launch two HC terminals with distinct Iroh identities ==="
 OUT_A="$("$HC_TMSG" --bg --json --name "$TERM_A" -- sh -c 'sleep 60')"

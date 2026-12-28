@@ -21,8 +21,8 @@ use tiny_messages::{
         read_default_identity_name, validate_name,
     },
     net::{
-        ExchangeOpts, IncomingRequest, OutgoingResponse, RelaySetting, accept_and_handle,
-        build_endpoint, run_exchange, run_ping,
+        BuiltEndpoint, ExchangeOpts, IncomingRequest, OutgoingResponse, RelaySetting,
+        accept_and_handle, build_endpoint, run_exchange, run_ping,
     },
     peers::{
         Allowlist, PeerDirectory, default_writable_peers_file, remove_peer, upsert_peer,
@@ -39,7 +39,7 @@ const EXIT_TIMEOUT: u8 = 124;
     name = "tmsg",
     version,
     about = "Real-time, post-quantum encrypted 1-to-1 messaging over Iroh",
-    after_help = "Examples:\n  tmsg init mathk --default --register --relay https://aps1-1.relay.n0.iroh.link./\n  tmsg listen --as work-agent --json\n  printf 'hello' | tmsg send work-agent -\n  printf '{\"cmd\":\"hostname\"}' | tmsg call work-exec -"
+    after_help = "Examples:\n  tmsg init alice --default --register\n  tmsg listen --as worker --json\n  printf 'hello' | tmsg send worker -\n  printf '{\"cmd\":\"status\"}' | tmsg call svc -"
 )]
 struct Cli {
     /// Local identity name (defaults to TMSG_AS or <state-dir>/default).
@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long, env = "TMSG_STATE_DIR", global = true, value_name = "DIR")]
     state_dir: Option<PathBuf>,
 
-    /// Explicit JSON peer file(s). When set, disables auto-discovery of dotfiles/local peer files.
+    /// Explicit JSON peer file(s). When set, disables auto-discovery of config/local peer files.
     #[arg(long = "peers", global = true, value_name = "FILE")]
     peers: Vec<PathBuf>,
 
@@ -74,7 +74,7 @@ struct Cli {
 enum Command {
     /// Generate (or load) a per-program Iroh identity key locally.
     Init {
-        /// Identity name ([a-z0-9._-], e.g. mathk, work-exec, reviewer).
+        /// Identity name ([a-z0-9._-], e.g. alice, worker, reviewer).
         name: String,
         /// Also register this public EndpointId into the peers JSON file.
         #[arg(long)]
@@ -261,26 +261,6 @@ fn resolve_explicit_peers(cli_peers: &[PathBuf]) -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn resolve_relay_setting(
-    cli_relay: Option<&str>,
-    local_name: Option<&str>,
-    dir: &PeerDirectory,
-) -> Result<RelaySetting> {
-    if let Some(raw) = cli_relay {
-        return RelaySetting::parse(raw);
-    }
-    if let Some(name) = local_name
-        && let Some(info) = dir.by_name.get(name)
-        && let Some(ref url) = info.relay
-    {
-        return Ok(RelaySetting::Custom(url.clone()));
-    }
-    if let Some(ref url) = dir.default_relay {
-        return Ok(RelaySetting::Custom(url.clone()));
-    }
-    Ok(RelaySetting::DefaultN0)
-}
-
 fn read_payload(opts: &PayloadOpts, max_bytes: usize) -> Result<(Vec<u8>, Option<String>, Option<String>)> {
     let sources = usize::from(opts.input.is_some())
         + usize::from(opts.text.is_some())
@@ -383,23 +363,21 @@ fn read_bounded_stdin(max_bytes: usize) -> Result<Vec<u8>> {
 fn write_ready_info(
     ready_file: Option<&Path>,
     ident: &LocalIdentity,
-    built: &tiny_messages::net::BuiltEndpoint,
+    built: &BuiltEndpoint,
 ) -> Result<()> {
-    let addr = built.endpoint.addr();
-    let ips: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+    let ips = built.local_addrs();
     let relay_str = built
-        .home_relay
-        .as_ref()
+        .home_relay()
         .map(ToString::to_string)
         .unwrap_or_else(|| "none".to_string());
 
     if let Some(path) = ready_file {
         let payload = json!({
-            "name": ident.name,
+            "name": ident.name(),
             "id": ident.id().to_string(),
-            "relay": built.home_relay.as_ref().map(ToString::to_string),
+            "relay": built.home_relay().map(ToString::to_string),
             "addrs": ips,
-            "online_ms": built.online_ms,
+            "online_ms": built.online_ms(),
         });
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -415,19 +393,16 @@ fn write_ready_info(
 
     eprintln!(
         "READY name={} id={} relay={} addrs={} online_ms={}",
-        ident.name,
+        ident.name(),
         ident.id(),
         relay_str,
         ips.join(","),
-        built.online_ms
+        built.online_ms()
     );
     Ok(())
 }
 
-fn format_incoming_json(
-    req: &IncomingRequest,
-    saved_to: Option<&Path>,
-) -> Value {
+fn format_incoming_json(req: &IncomingRequest, saved_to: Option<&Path>) -> Value {
     let (text, bytes_b64) = if saved_to.is_some() {
         (None, None)
     } else if let Ok(s) = std::str::from_utf8(&req.body) {
@@ -454,10 +429,7 @@ fn format_incoming_json(
 }
 
 fn print_incoming_human(req: &IncomingRequest, saved_to: Option<&Path>) {
-    let who = req
-        .from_name
-        .as_deref()
-        .unwrap_or("unknown");
+    let who = req.from_name.as_deref().unwrap_or("unknown");
     let short = &req.from_id.to_string()[..12];
     if let Some(path) = saved_to {
         println!(
@@ -481,6 +453,44 @@ fn print_incoming_human(req: &IncomingRequest, saved_to: Option<&Path>) {
     let _ = io::stdout().flush();
 }
 
+fn deliver_incoming_msg(
+    req: &IncomingRequest,
+    save_dir: Option<&Path>,
+    json_mode: bool,
+) -> OutgoingResponse {
+    let saved = if let Some(dir) = save_dir {
+        if req.header.filename.is_some() || std::str::from_utf8(&req.body).is_err() {
+            match save_attachment(dir, &req.header.id, req.header.filename.as_deref(), &req.body) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return OutgoingResponse {
+                        header: ResponseHeader::err(
+                            req.header.id.clone(),
+                            format!("failed to save attachment: {e}"),
+                        ),
+                        body: Vec::new(),
+                    };
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if json_mode {
+        println!("{}", format_incoming_json(req, saved.as_deref()));
+        let _ = io::stdout().flush();
+    } else {
+        print_incoming_human(req, saved.as_deref());
+    }
+    OutgoingResponse {
+        header: ResponseHeader::ok(req.header.id.clone()),
+        body: Vec::new(),
+    }
+}
+
 async fn run_exec_handler(
     program: &OsString,
     args: &[OsString],
@@ -498,7 +508,7 @@ async fn run_exec_handler(
         .stderr(std::process::Stdio::piped())
         .env("TMSG_FROM_ID", req.from_id.to_string())
         .env("TMSG_MSG_ID", &req.header.id)
-        .env("TMSG_SELF_NAME", &ident.name)
+        .env("TMSG_SELF_NAME", ident.name())
         .env("TMSG_SELF_ID", ident.id().to_string());
     if let Some(ref name) = req.from_name {
         cmd.env("TMSG_FROM_NAME", name);
@@ -568,15 +578,7 @@ async fn run_exec_handler(
         Some("application/octet-stream".to_string())
     };
     OutgoingResponse {
-        header: ResponseHeader {
-            v: tiny_messages::wire::PROTOCOL_VERSION,
-            id: req.header.id.clone(),
-            ok,
-            status: Some(code),
-            content_type: ct,
-            filename: None,
-            error,
-        },
+        header: ResponseHeader::with_status(req.header.id.clone(), ok, code, ct, error),
         body: output.stdout,
     }
 }
@@ -604,7 +606,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let target = default_writable_peers_file(&explicit_peers)?;
                 let relay_for_entry = peer_relay
                     .as_deref()
-                    .or(cli.relay.as_deref().filter(|r| !matches!(r.to_ascii_lowercase().as_str(), "n0" | "default" | "none" | "disabled" | "off")));
+                    .or_else(|| RelaySetting::peer_relay_override(cli.relay.as_deref()));
                 upsert_peer(
                     &target,
                     &name,
@@ -619,11 +621,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
-                        "name": ident.name,
+                        "name": ident.name(),
                         "id": ident.id().to_string(),
                         "created": created,
                         "default": default,
-                        "key_path": ident.path.display().to_string(),
+                        "key_path": ident.key_path().display().to_string(),
                         "registered_in": registered_in.map(|p| p.display().to_string()),
                     }))?
                 );
@@ -639,9 +641,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
-                        "name": ident.name,
+                        "name": ident.name(),
                         "id": ident.id().to_string(),
-                        "key_path": ident.path.display().to_string(),
+                        "key_path": ident.key_path().display().to_string(),
                     }))?
                 );
             } else {
@@ -657,12 +659,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             set_default_relay,
         } => {
             let ident = load_identity(&state_dir, cli.identity.as_deref())?;
-            let peer_name = alias.as_deref().unwrap_or(&ident.name);
+            let peer_name = alias.as_deref().unwrap_or(ident.name());
             validate_name(peer_name)?;
             let target = default_writable_peers_file(&explicit_peers)?;
             let relay_for_entry = peer_relay
                 .as_deref()
-                .or(cli.relay.as_deref().filter(|r| !matches!(r.to_ascii_lowercase().as_str(), "n0" | "default" | "none" | "disabled" | "off")));
+                .or_else(|| RelaySetting::peer_relay_override(cli.relay.as_deref()));
             upsert_peer(
                 &target,
                 peer_name,
@@ -735,8 +737,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
                 if cli.json {
                     let list: Vec<Value> = dir
-                        .by_name
-                        .values()
+                        .peers()
                         .map(|p| {
                             json!({
                                 "name": p.name,
@@ -750,13 +751,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
-                            "default_relay": dir.default_relay.as_ref().map(ToString::to_string),
-                            "files": dir.loaded_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                            "default_relay": dir.default_relay().map(ToString::to_string),
+                            "files": dir.loaded_files().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                             "peers": list,
                         }))?
                     );
                 } else {
-                    for p in dir.by_name.values() {
+                    for p in dir.peers() {
                         let relay = p
                             .relay
                             .as_ref()
@@ -774,10 +775,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let ident = load_identity(&state_dir, cli.identity.as_deref())?;
             let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
             let target = dir.resolve_target(&peer, dial.peer_relay.as_deref())?;
-            let relay_setting =
-                resolve_relay_setting(cli.relay.as_deref(), Some(&ident.name), &dir)?;
+            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
             let built = build_endpoint(
-                ident.secret.clone(),
+                &ident,
                 &relay_setting,
                 false,
                 Duration::from_secs(dial.timeout.max(5)),
@@ -793,7 +793,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Duration::from_secs(dial.retry),
             )
             .await;
-            let _ = tokio::time::timeout(Duration::from_millis(300), built.endpoint.close()).await;
+            built.close(Some(Duration::from_millis(300))).await;
             let res = res?;
 
             if cli.json {
@@ -833,10 +833,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
             let target = dir.resolve_target(&peer, dial.peer_relay.as_deref())?;
             let (body, content_type, filename) = read_payload(&payload, cli.max_bytes)?;
-            let relay_setting =
-                resolve_relay_setting(cli.relay.as_deref(), Some(&ident.name), &dir)?;
+            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
             let built = build_endpoint(
-                ident.secret.clone(),
+                &ident,
                 &relay_setting,
                 false,
                 Duration::from_secs(dial.timeout.max(5)),
@@ -857,7 +856,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
             )
             .await;
-            let _ = tokio::time::timeout(Duration::from_millis(300), built.endpoint.close()).await;
+            built.close(Some(Duration::from_millis(300))).await;
             let res = res?;
 
             if !res.response.ok {
@@ -895,10 +894,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
             let target = dir.resolve_target(&peer, dial.peer_relay.as_deref())?;
             let (body, content_type, filename) = read_payload(&payload, cli.max_bytes)?;
-            let relay_setting =
-                resolve_relay_setting(cli.relay.as_deref(), Some(&ident.name), &dir)?;
+            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
             let built = build_endpoint(
-                ident.secret.clone(),
+                &ident,
                 &relay_setting,
                 false,
                 Duration::from_secs(dial.timeout.max(5)),
@@ -919,7 +917,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
             )
             .await;
-            let _ = tokio::time::timeout(Duration::from_millis(300), built.endpoint.close()).await;
+            built.close(Some(Duration::from_millis(300))).await;
             let res = res?;
 
             if cli.json {
@@ -978,15 +976,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 &listen.allow,
                 listen.allow_any,
             )?);
-            let relay_setting =
-                resolve_relay_setting(cli.relay.as_deref(), Some(&ident.name), &dir)?;
-            let built = build_endpoint(
-                ident.secret.clone(),
-                &relay_setting,
-                true,
-                Duration::from_secs(20),
-            )
-            .await?;
+            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
+            let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
             write_ready_info(listen.ready_file.as_deref(), &ident, &built)?;
 
             let save_dir = listen.save_dir.clone();
@@ -1003,49 +994,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             body: Vec::new(),
                         };
                     }
-                    let saved = if let Some(ref dir) = save_dir {
-                        if req.header.filename.is_some()
-                            || std::str::from_utf8(&req.body).is_err()
-                        {
-                            match save_attachment(
-                                dir,
-                                &req.header.id,
-                                req.header.filename.as_deref(),
-                                &req.body,
-                            ) {
-                                Ok(p) => Some(p),
-                                Err(e) => {
-                                    return OutgoingResponse {
-                                        header: ResponseHeader::err(
-                                            req.header.id,
-                                            format!("failed to save attachment: {e}"),
-                                        ),
-                                        body: Vec::new(),
-                                    };
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    if json_mode {
-                        println!("{}", format_incoming_json(&req, saved.as_deref()));
-                        let _ = io::stdout().flush();
-                    } else {
-                        print_incoming_human(&req, saved.as_deref());
-                    }
-                    OutgoingResponse {
-                        header: ResponseHeader::ok(req.header.id),
-                        body: Vec::new(),
-                    }
+                    deliver_incoming_msg(&req, save_dir.as_deref(), json_mode)
                 }
             });
 
             let handled = accept_and_handle(
-                &built.endpoint,
+                &built,
                 allowlist,
                 cli.max_bytes,
                 1,
@@ -1054,7 +1008,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 handler,
             )
             .await?;
-            built.endpoint.close().await;
+            built.close(None).await;
 
             if handled == 0 {
                 Ok(ExitCode::from(EXIT_TIMEOUT))
@@ -1075,15 +1029,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 &listen.allow,
                 listen.allow_any,
             )?);
-            let relay_setting =
-                resolve_relay_setting(cli.relay.as_deref(), Some(&ident.name), &dir)?;
-            let built = build_endpoint(
-                ident.secret.clone(),
-                &relay_setting,
-                true,
-                Duration::from_secs(20),
-            )
-            .await?;
+            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
+            let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
             write_ready_info(listen.ready_file.as_deref(), &ident, &built)?;
 
             let save_dir = listen.save_dir.clone();
@@ -1100,49 +1047,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             body: Vec::new(),
                         };
                     }
-                    let saved = if let Some(ref dir) = save_dir {
-                        if req.header.filename.is_some()
-                            || std::str::from_utf8(&req.body).is_err()
-                        {
-                            match save_attachment(
-                                dir,
-                                &req.header.id,
-                                req.header.filename.as_deref(),
-                                &req.body,
-                            ) {
-                                Ok(p) => Some(p),
-                                Err(e) => {
-                                    return OutgoingResponse {
-                                        header: ResponseHeader::err(
-                                            req.header.id,
-                                            format!("failed to save attachment: {e}"),
-                                        ),
-                                        body: Vec::new(),
-                                    };
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    if json_mode {
-                        println!("{}", format_incoming_json(&req, saved.as_deref()));
-                        let _ = io::stdout().flush();
-                    } else {
-                        print_incoming_human(&req, saved.as_deref());
-                    }
-                    OutgoingResponse {
-                        header: ResponseHeader::ok(req.header.id),
-                        body: Vec::new(),
-                    }
+                    deliver_incoming_msg(&req, save_dir.as_deref(), json_mode)
                 }
             });
 
             let _handled = accept_and_handle(
-                &built.endpoint,
+                &built,
                 allowlist,
                 cli.max_bytes,
                 4,
@@ -1151,7 +1061,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 handler,
             )
             .await?;
-            built.endpoint.close().await;
+            built.close(None).await;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1170,15 +1080,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 &listen.allow,
                 listen.allow_any,
             )?);
-            let relay_setting =
-                resolve_relay_setting(cli.relay.as_deref(), Some(&ident.name), &dir)?;
-            let built = build_endpoint(
-                ident.secret.clone(),
-                &relay_setting,
-                true,
-                Duration::from_secs(20),
-            )
-            .await?;
+            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
+            let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
             write_ready_info(listen.ready_file.as_deref(), &ident, &built)?;
 
             let save_dir = listen.save_dir.clone();
@@ -1199,45 +1102,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             header: ResponseHeader::ok(req.header.id),
                             body: req.body,
                         },
-                        RequestKind::Msg => {
-                            let saved = if let Some(ref dir) = save_dir {
-                                if req.header.filename.is_some()
-                                    || std::str::from_utf8(&req.body).is_err()
-                                {
-                                    match save_attachment(
-                                        dir,
-                                        &req.header.id,
-                                        req.header.filename.as_deref(),
-                                        &req.body,
-                                    ) {
-                                        Ok(p) => Some(p),
-                                        Err(e) => {
-                                            return OutgoingResponse {
-                                                header: ResponseHeader::err(
-                                                    req.header.id,
-                                                    format!("failed to save attachment: {e}"),
-                                                ),
-                                                body: Vec::new(),
-                                            };
-                                        }
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            if json_mode {
-                                println!("{}", format_incoming_json(&req, saved.as_deref()));
-                                let _ = io::stdout().flush();
-                            } else {
-                                print_incoming_human(&req, saved.as_deref());
-                            }
-                            OutgoingResponse {
-                                header: ResponseHeader::ok(req.header.id),
-                                body: Vec::new(),
-                            }
-                        }
+                        RequestKind::Msg => deliver_incoming_msg(&req, save_dir.as_deref(), json_mode),
                         RequestKind::Req => match exec_prog {
                             Some(ref prog) => {
                                 run_exec_handler(prog, &exec_args, &ident_h, &req, max_bytes).await
@@ -1255,7 +1120,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             });
 
             let _handled = accept_and_handle(
-                &built.endpoint,
+                &built,
                 allowlist,
                 cli.max_bytes,
                 concurrency,
@@ -1264,7 +1129,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 handler,
             )
             .await?;
-            built.endpoint.close().await;
+            built.close(None).await;
             Ok(ExitCode::SUCCESS)
         }
     }

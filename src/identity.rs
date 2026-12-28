@@ -1,21 +1,44 @@
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, SecretKey};
 use std::{
-    fs,
+    fmt, fs,
     io::Write,
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalIdentity {
-    pub name: String,
-    pub secret: SecretKey,
-    pub path: PathBuf,
+    name: String,
+    secret: SecretKey,
+    path: PathBuf,
+}
+
+impl fmt::Debug for LocalIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalIdentity")
+            .field("name", &self.name)
+            .field("id", &self.id().to_string())
+            .field("secret", &"<redacted>")
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 impl LocalIdentity {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn id(&self) -> EndpointId {
         self.secret.public()
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn secret(&self) -> &SecretKey {
+        &self.secret
     }
 }
 
@@ -54,24 +77,20 @@ pub fn default_state_dir() -> Result<PathBuf> {
     Ok(base.join("tmsg"))
 }
 
-pub fn keys_dir(state_dir: &Path) -> PathBuf {
+fn keys_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("keys")
 }
 
-pub fn key_path(state_dir: &Path, name: &str) -> Result<PathBuf> {
+fn key_path(state_dir: &Path, name: &str) -> Result<PathBuf> {
     validate_name(name)?;
     Ok(keys_dir(state_dir).join(format!("{name}.key")))
 }
 
-pub fn local_peers_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("local-peers.json")
-}
-
-pub fn default_name_path(state_dir: &Path) -> PathBuf {
+fn default_name_path(state_dir: &Path) -> PathBuf {
     state_dir.join("default")
 }
 
-pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -192,7 +211,7 @@ pub fn read_default_identity_name(state_dir: &Path) -> Result<Option<String>> {
     Ok(Some(trimmed.to_string()))
 }
 
-pub fn resolve_identity_name(state_dir: &Path, explicit: Option<&str>) -> Result<String> {
+fn resolve_identity_name(state_dir: &Path, explicit: Option<&str>) -> Result<String> {
     if let Some(name) = explicit {
         validate_name(name)?;
         return Ok(name.to_string());
@@ -276,27 +295,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_roundtrip_and_default() {
+    fn identity_roundtrip_and_redacted_debug() {
         let dir = tempfile::tempdir().unwrap();
-        let (id1, created1) = init_identity(dir.path(), "mathk-ctl", false, true).unwrap();
+        let (id1, created1) = init_identity(dir.path(), "alice-ctl", false, true).unwrap();
         assert!(created1);
-        let (id2, created2) = init_identity(dir.path(), "mathk-ctl", false, false).unwrap();
+        let (id2, created2) = init_identity(dir.path(), "alice-ctl", false, false).unwrap();
         assert!(!created2);
         assert_eq!(id1.id(), id2.id());
 
+        let dbg = format!("{id1:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains(&hex::encode(id1.secret().to_bytes())));
+
         let loaded = load_identity(dir.path(), None).unwrap();
-        assert_eq!(loaded.name, "mathk-ctl");
+        assert_eq!(loaded.name(), "alice-ctl");
         assert_eq!(loaded.id(), id1.id());
 
-        let (id3, created3) = init_identity(dir.path(), "mathk-ctl", true, false).unwrap();
+        let (id3, created3) = init_identity(dir.path(), "alice-ctl", true, false).unwrap();
         assert!(created3);
         assert_ne!(id1.id(), id3.id());
     }
 
     #[test]
     fn name_validation_rejects_traversal() {
-        assert!(validate_name("mathk").is_ok());
-        assert!(validate_name("work-exec.1_a").is_ok());
+        assert!(validate_name("alice").is_ok());
+        assert!(validate_name("worker.1_a").is_ok());
         assert!(validate_name("").is_err());
         assert!(validate_name("../evil").is_err());
         assert!(validate_name("a..b").is_err());

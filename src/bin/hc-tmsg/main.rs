@@ -16,9 +16,12 @@ use std::{
 use tiny_messages::{
     identity::{
         default_state_dir, delete_identity, init_identity, list_identities, load_identity,
-        local_peers_path, validate_name,
+        validate_name,
     },
-    peers::{default_writable_peers_file, remove_peer, upsert_peer},
+    net::RelaySetting,
+    peers::{
+        default_writable_peers_file, register_local_peer, unregister_local_peer, upsert_peer,
+    },
 };
 
 #[derive(Parser)]
@@ -50,7 +53,7 @@ struct Cli {
     #[arg(long)]
     term: Option<String>,
 
-    /// Also register this terminal's public EndpointId into the synced dotfiles peers.json.
+    /// Also register this terminal's public EndpointId into the shared peers.json.
     #[arg(long)]
     register: bool,
 
@@ -239,21 +242,8 @@ fn ensure_hc_identity(
         None => random_hc_identity_name()?,
     };
     let (ident, _) = init_identity(state_dir, &name, false, false)?;
-    let relay_val = relay.filter(|r| {
-        !matches!(
-            r.to_ascii_lowercase().as_str(),
-            "n0" | "default" | "none" | "disabled" | "off"
-        )
-    });
-    let local_peers = local_peers_path(state_dir);
-    upsert_peer(
-        &local_peers,
-        &name,
-        ident.id(),
-        relay_val,
-        Some("hc terminal"),
-        None,
-    )?;
+    let relay_val = RelaySetting::peer_relay_override(relay);
+    register_local_peer(state_dir, &name, ident.id(), relay_val, Some("hc terminal"))?;
     if register_shared {
         let shared = default_writable_peers_file(explicit_peers)?;
         upsert_peer(&shared, &name, ident.id(), relay_val, Some("hc terminal"), None)?;
@@ -264,8 +254,7 @@ fn ensure_hc_identity(
 fn resolve_terminal_identity(cli: &Cli, state_dir: &Path) -> Result<(String, String, Option<String>)> {
     if let Some(ref name) = cli.identity {
         let ident = load_identity(state_dir, Some(name))?;
-        let id = ident.id().to_string();
-        return Ok((ident.name, id, None));
+        return Ok((ident.name().to_string(), ident.id().to_string(), None));
     }
     let term = inspect_hc_term(cli.term.as_deref())?;
     let term_id = term["address"]
@@ -286,7 +275,7 @@ fn resolve_terminal_identity(cli: &Cli, state_dir: &Path) -> Result<(String, Str
             "HC label tmsg-id mismatch for '{name}'"
         );
     }
-    Ok((ident.name, id, term_id))
+    Ok((ident.name().to_string(), id, term_id))
 }
 
 fn run_tmsg_passthrough(cli: &Cli, state_dir: &Path, identity_name: &str, sub_args: &[OsString]) -> Result<ExitCode> {
@@ -616,11 +605,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }
                 }
             }
-            let local_peers = local_peers_path(&state_dir);
             let mut removed = Vec::new();
             for (name, _, _) in list_identities(&state_dir)? {
                 if name.starts_with("hc-") && !live_names.contains(&name) {
-                    let _ = remove_peer(&local_peers, &name);
+                    let _ = unregister_local_peer(&state_dir, &name);
                     let _ = delete_identity(&state_dir, &name);
                     removed.push(name);
                 }

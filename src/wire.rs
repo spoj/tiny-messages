@@ -7,9 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const ALPN: &[u8] = b"spoj/tmsg/2";
-pub const PROTOCOL_VERSION: u8 = 2;
-pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(crate) const ALPN: &[u8] = b"spoj/tmsg/2";
+pub(crate) const PROTOCOL_VERSION: u8 = 2;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum RequestKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestHeader {
-    pub v: u8,
+    pub(crate) v: u8,
     pub id: String,
     pub kind: RequestKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,7 +33,7 @@ pub struct RequestHeader {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseHeader {
-    pub v: u8,
+    pub(crate) v: u8,
     pub id: String,
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,15 +86,33 @@ impl ResponseHeader {
             error: Some(msg.into()),
         }
     }
+
+    pub fn with_status(
+        id: String,
+        ok: bool,
+        status: i32,
+        content_type: Option<String>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id,
+            ok,
+            status: Some(status),
+            content_type,
+            filename: None,
+            error,
+        }
+    }
 }
 
-pub fn random_id() -> Result<String> {
+fn random_id() -> Result<String> {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).context("generate message id")?;
     Ok(hex::encode(buf))
 }
 
-pub async fn write_frame<T: Serialize>(
+pub(crate) async fn write_frame<T: Serialize>(
     send: &mut SendStream,
     header: &T,
     body: &[u8],
@@ -116,7 +134,7 @@ pub async fn write_frame<T: Serialize>(
     Ok(())
 }
 
-pub async fn read_frame<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn read_frame<T: for<'de> Deserialize<'de>>(
     recv: &mut RecvStream,
     max_body: usize,
 ) -> Result<(T, Vec<u8>)> {
