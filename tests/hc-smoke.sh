@@ -1,55 +1,68 @@
 #!/usr/bin/env bash
-# Optional, local-only end-to-end test with a real Herdr Core and disposable mailbox.
-# Run after cargo build. Set BIN_DIR=target/release to test release binaries.
 set -euo pipefail
-export PATH="$(cd "${BIN_DIR:-target/debug}" && pwd):$PATH"
-unset HC_TERMINAL_ID TMSG_HOME
-root=$(mktemp -d)
-suffix=${root##*.}
-# Short session names fit under the Unix socket limit on Termux, too.
-export HC_SESSION="m${suffix:0:6}"
-trap 'hc server stop >/dev/null 2>&1 || true; rm -rf -- "$root"' EXIT
-export GIT_ALLOW_PROTOCOL=file
-cd "$root"
-git init -q --bare -b main box.git
-git -C box.git config uploadpack.allowFilter true
 
-tmsg --home owner init "$root/box.git" >/dev/null
-for user in 'first profile' second; do
-    tmsg --home "$user" device | tmsg --home owner admit - >/dev/null
-done
-tmsg --home owner bootstrap > pin.json
-for user in 'first profile' second; do
-    tmsg --home "$user" join "$root/box.git" pin.json
+BIN_DIR="${1:-$(pwd)/target/debug}"
+HC_TMSG="$BIN_DIR/hc-tmsg"
+if [[ ! -x "$HC_TMSG" ]]; then
+  echo "missing $HC_TMSG (run cargo build first)" >&2
+  exit 1
+fi
+
+TMP="$(mktemp -d)"
+TERM_A="tmsg-v2-a-$$"
+TERM_B="tmsg-v2-b-$$"
+cleanup() {
+  hc kill "$TERM_A" >/dev/null 2>&1 || true
+  hc rm "$TERM_A" >/dev/null 2>&1 || true
+  hc kill "$TERM_B" >/dev/null 2>&1 || true
+  hc rm "$TERM_B" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+export TMSG_STATE_DIR="$TMP/state"
+export TMSG_RELAY="https://aps1-1.relay.n0.iroh.link./"
+
+echo "=== 1. Launch two HC terminals with distinct Iroh identities ==="
+OUT_A="$("$HC_TMSG" --bg --json --name "$TERM_A" -- sh -c 'sleep 60')"
+OUT_B="$("$HC_TMSG" --bg --json --name "$TERM_B" -- sh -c 'sleep 60')"
+NAME_A="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_as"])' "$OUT_A")"
+ID_A="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_id"])' "$OUT_A")"
+NAME_B="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_as"])' "$OUT_B")"
+ID_B="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_id"])' "$OUT_B")"
+
+echo "TERM_A: $NAME_A $ID_A"
+echo "TERM_B: $NAME_B $ID_B"
+[[ "$NAME_A" != "$NAME_B" ]]
+[[ "$ID_A" != "$ID_B" ]]
+
+echo "=== 2. Verify hc-tmsg --term addr ==="
+ADDR_A="$("$HC_TMSG" --term "$TERM_A" addr)"
+[[ "$ADDR_A" == "$NAME_A $ID_A" ]]
+
+echo "=== 3. Live wait on TERM_B + send from TERM_A ==="
+"$HC_TMSG" --term "$TERM_B" --json wait --timeout 20 >"$TMP/recv.json" 2>"$TMP/recv.err" &
+WAIT_PID=$!
+for _ in $(seq 1 60); do
+  if grep -q "^READY " "$TMP/recv.err" 2>/dev/null; then break; fi
+  sleep 0.2
 done
 
-# Launch and lookup must work from outside the terminal, across profile boundaries,
-# and inside a program started by HC (which does not inherit TMSG_HOME).
-wrapper=$(command -v hc-tmsg)
-read -r a address_a < <(hc-tmsg --home 'first profile' --bg --no-notify --name first -- "$wrapper" addr)
-read -r b address_b < <(hc-tmsg --home second --bg --no-notify --name second -- "$wrapper" addr)
-for tid in "$a" "$b"; do
-    hc wait "$tid" --timeout 15 >/dev/null
-    test "$(hc read "$tid" --lines 5)" = "$(hc-tmsg --term "$tid" addr)"
-done
-test "$address_a" != "$address_b"
-id=$(printf '%s' 'First message' | hc-tmsg --term "$a" send "$address_b" -)
-hc-tmsg --term "$b" inbox --sync --json | grep -Fq "$id"
-answer=$(printf '%s' 'Second message' | hc-tmsg --term "$b" reply "$id" -)
-hc-tmsg --term "$a" wait --timeout 5 --json | grep -Fq "$answer"
-hc-tmsg --term "$a" ack "$answer"
-test "$(hc-tmsg --home 'first profile' --as "$address_a" inbox --json)" = '[]'
-# Same-device forwarding should use the selected route, too.
-read -r c address_c < <(hc-tmsg --home second --bg --no-notify -- "$wrapper" addr)
-local_id=$(printf 'Same device\n' | hc-tmsg --term "$b" send "$address_c" -)
-hc-tmsg --term "$c" inbox --sync --json | grep -Fq "$local_id"
-hc-tmsg --term "$b" ack "$id"
-test "$(hc-tmsg --term "$b" inbox --json)" = '[]'
-status=0
-hc-tmsg --term "$b" wait --timeout 0 || status=$?
-test "$status" = 124
-# Here labels an existing terminal without creating a nested one.
-hc run --bg --no-notify --name already -- "$wrapper" --home "$root/second" here >/dev/null
-hc wait already --timeout 10 >/dev/null
-test "$(hc read already --lines 5)" = "$(hc-tmsg --term already addr)"
-echo 'HC terminals, two profiles, replies, acknowledgements and local routes passed.'
+"$HC_TMSG" --term "$TERM_A" send "$NAME_B" --text "hello from hc terminal A" --timeout 20 >/dev/null
+wait "$WAIT_PID"
+
+python3 - "$TMP/recv.json" "$NAME_A" "$ID_A" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["from_name"] == sys.argv[2], d
+assert d["from"] == sys.argv[3], d
+assert d["text"] == "hello from hc terminal A", d
+print("HC_SMOKE_OK", d["id"], d["paths"])
+PY
+
+echo "=== 4. Kill terminals and verify hc-tmsg clean ==="
+hc kill "$TERM_A" >/dev/null 2>&1 || true
+hc rm "$TERM_A" >/dev/null 2>&1 || true
+hc kill "$TERM_B" >/dev/null 2>&1 || true
+hc rm "$TERM_B" >/dev/null 2>&1 || true
+"$HC_TMSG" clean --json

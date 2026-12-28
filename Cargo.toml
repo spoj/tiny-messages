@@ -1,14 +1,14 @@
 [package]
 name = "tiny-messages"
-version = "0.2.0"
+version = "2.0.0"
 default-run = "tmsg"
 edition = "2024"
-rust-version = "1.90"
-description = "Encrypted, signed mail for people and agents over a private Git repository"
+rust-version = "1.91"
+description = "Real-time, post-quantum encrypted 1-to-1 messaging between programs over Iroh"
 license = "MIT"
 repository = "https://github.com/spoj/tiny-messages"
-keywords = ["git", "mail", "cli", "age", "messaging"]
-categories = ["command-line-utilities"]
+keywords = ["iroh", "quic", "p2p", "post-quantum", "messaging"]
+categories = ["command-line-utilities", "network-programming"]
 include = ["src/**", "tests/**", "Cargo.lock", "README.md", "LICENSE", "Cargo.toml"]
 
 [[bin]]
@@ -20,19 +20,22 @@ name = "hc-tmsg"
 path = "src/bin/hc-tmsg/main.rs"
 
 [dependencies]
-age = { version = "0.13", default-features = false, features = ["armor"] }
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "6"
 getrandom = "0.4"
 hex = "0.4"
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time", "signal", "process", "sync"] }
+
+[dev-dependencies]
 tempfile = "3.27"
-wait-timeout = "0.2"
 
 [profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
 strip = true
-lto = "thin"
