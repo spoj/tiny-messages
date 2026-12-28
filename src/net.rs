@@ -83,7 +83,7 @@ pub async fn build_endpoint(
             .context("bind Iroh endpoint (custom relay)")?,
     };
 
-    if !matches!(relay, RelaySetting::Disabled) {
+    if accept_alpn && !matches!(relay, RelaySetting::Disabled) {
         tokio::time::timeout(online_timeout, endpoint.online())
             .await
             .context("timed out waiting for Iroh relay to come online")?;

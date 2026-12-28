@@ -793,7 +793,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Duration::from_secs(dial.retry),
             )
             .await;
-            built.endpoint.close().await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), built.endpoint.close()).await;
             let res = res?;
 
             if cli.json {
@@ -857,7 +857,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
             )
             .await;
-            built.endpoint.close().await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), built.endpoint.close()).await;
             let res = res?;
 
             if !res.response.ok {
@@ -919,7 +919,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 },
             )
             .await;
-            built.endpoint.close().await;
+            let _ = tokio::time::timeout(Duration::from_millis(300), built.endpoint.close()).await;
             let res = res?;
 
             if cli.json {
