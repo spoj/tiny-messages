@@ -125,13 +125,16 @@ fn hc(args: &[&str]) -> Result<Value> {
 }
 
 fn parse_hc(out: std::process::Output) -> Result<Value> {
-    let value: Value =
-        serde_json::from_slice(&out.stdout).context("expected JSON from hc; check hc --version")?;
     if !out.status.success() {
+        // HC reports errors on stderr even in JSON mode. Do not echo argv or screens.
+        let value: Value = serde_json::from_slice(&out.stderr)
+            .or_else(|_| serde_json::from_slice(&out.stdout))
+            .unwrap_or(Value::Null);
         let kind = value["error"]["kind"].as_str().unwrap_or("unknown error");
-        bail!("hc failed: {kind:?}");
+        let hint = value["error"]["hint"].as_str().unwrap_or("check hc --help");
+        bail!("hc failed ({kind:?}): {hint:?}");
     }
-    Ok(value)
+    serde_json::from_slice(&out.stdout).context("expected JSON from hc; check hc --version")
 }
 
 fn local_term(name: &str) -> bool {

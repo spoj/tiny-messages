@@ -5,7 +5,9 @@ set -euo pipefail
 export PATH="$(cd "${BIN_DIR:-target/debug}" && pwd):$PATH"
 unset HC_TERMINAL_ID TMSG_HOME
 root=$(mktemp -d)
-export HC_SESSION="hc-tmsg-check-${root##*.}-$$"
+suffix=${root##*.}
+# Short session names fit under the Unix socket limit on Termux, too.
+export HC_SESSION="m${suffix:0:6}"
 trap 'hc server stop >/dev/null 2>&1 || true; rm -rf -- "$root"' EXIT
 export GIT_ALLOW_PROTOCOL=file
 cd "$root"
