@@ -315,11 +315,12 @@ pub async fn run_exchange(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IncomingRequest {
     pub from_id: EndpointId,
     pub from_name: Option<String>,
     pub header: RequestHeader,
+    #[serde(skip)]
     pub body: Vec<u8>,
     pub paths: Vec<String>,
 }
@@ -343,6 +344,30 @@ where
     F: Fn(IncomingRequest) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = OutgoingResponse> + Send + 'static,
 {
+    accept_filtered(
+        built, move |id| Some((allowlist.is_allowed(id)?, max_bytes)), concurrency, max_requests,
+        idle_timeout, move |req| {
+            let reply = handler(req);
+            async move { (reply.await, true) }
+        },
+    ).await
+}
+
+/// A shared listener can authorize additional subscribers and handle a message
+/// for them without counting it toward its own receive limit.
+pub async fn accept_filtered<F, Fut>(
+    built: &BuiltEndpoint,
+    authorize: impl Fn(&EndpointId) -> Option<(Option<String>, usize)>,
+    concurrency: usize,
+    max_requests: Option<usize>,
+    idle_timeout: Option<Duration>,
+    handler: F,
+) -> Result<usize>
+where
+    F: Fn(IncomingRequest) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = (OutgoingResponse, bool)> + Send + 'static,
+{
+    let handler = Arc::new(handler);
     let endpoint = &built.endpoint;
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut handled: usize = 0;
@@ -390,7 +415,7 @@ where
         };
 
         let remote_id = conn.remote_id();
-        let Some(from_name) = allowlist.is_allowed(&remote_id) else {
+        let Some((from_name, max_bytes)) = authorize(&remote_id) else {
             conn.close(403u32.into(), b"unauthorized peer");
             continue;
         };
@@ -431,7 +456,7 @@ where
                     let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
                     continue;
                 }
-                let out = handler(IncomingRequest {
+                let (out, counted) = handler(IncomingRequest {
                     from_id: remote_id,
                     from_name: from_name.clone(),
                     header: req_hdr,
@@ -441,7 +466,7 @@ where
                 .await;
                 let _ = write_frame(&mut send, &out.header, &out.body).await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-                handled += 1;
+                handled += usize::from(counted);
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
             continue;
@@ -480,7 +505,7 @@ where
                         let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
                         return;
                     }
-                    let out = handler_s(IncomingRequest {
+                    let (out, _) = handler_s(IncomingRequest {
                         from_id: remote_id,
                         from_name: from_name_s,
                         header: req_hdr,

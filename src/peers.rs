@@ -69,7 +69,7 @@ pub struct PeerDirectory {
     loaded_files: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Allowlist {
     allowed: HashMap<EndpointId, Option<String>>,
     allow_any: bool,

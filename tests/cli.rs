@@ -684,13 +684,16 @@ fn tags_route_to_matching_local_listeners() {
         ("build message", Some("build")),
         ("deploy message", Some("deploy")),
     ];
-    for (text, tag) in messages {
+    let send = |addr: &str, text: &str, tag: Option<&str>| {
         let mut args = vec!["--as", "sender", "--relay", "none", "send", "listener"];
-        args.extend(["--text", text, "--addr", &addr, "--timeout", "5"]);
+        args.extend(["--text", text, "--addr", addr, "--timeout", "5"]);
         if let Some(tag) = tag {
             args.extend(["--tag", tag]);
         }
-        let out = run_tmsg(&state, &peers, &args);
+        run_tmsg(&state, &peers, &args)
+    };
+    for (text, tag) in messages {
+        let out = send(&addr, text, tag);
         assert!(out.status.success(), "send {text}: {out:?}");
     }
 
@@ -709,6 +712,23 @@ fn tags_route_to_matching_local_listeners() {
     check(one, &messages[2..3]);
     check(filtered, &messages[2..]);
     check(all, &messages);
+
+    // Only the follower authorizes sender. Its limit survives owner loss.
+    let (owner, ready) = start("owner", &["listen", "--allow", "listener"]);
+    let (backup, _) = start("backup", &["listen", "--tag", "audit", "--max", "2"]);
+    let addr = first_addr(&ready);
+    let missed = send(&addr, "no match", None);
+    assert!(!missed.status.success());
+    assert!(String::from_utf8_lossy(&missed.stderr).contains("no matching listener"));
+    let audit = Some("audit");
+    assert!(send(&addr, "before", audit).status.success());
+    let path = dir.path().join("backup.json");
+    fs::remove_file(&path).unwrap();
+    drop(owner);
+    let addr = first_addr(&wait_ready(&path, Duration::from_secs(5)));
+    assert!(!send(&addr, "wrong tag", Some("other")).status.success());
+    assert!(send(&addr, "after", audit).status.success());
+    check(backup, &[("before", audit), ("after", audit)]);
 }
 
 #[test]

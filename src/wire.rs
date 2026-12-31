@@ -26,6 +26,8 @@ pub struct RequestHeader {
     pub id: String,
     pub kind: RequestKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
@@ -56,6 +58,7 @@ impl RequestHeader {
             v: PROTOCOL_VERSION,
             id: random_id()?,
             kind,
+            tag: None,
             content_type,
             filename,
         })

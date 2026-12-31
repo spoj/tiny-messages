@@ -32,6 +32,8 @@ use tiny_messages::{
     },
 };
 
+mod shared;
+
 const EXIT_TIMEOUT: u8 = 124;
 
 #[derive(Parser)]
@@ -138,6 +140,9 @@ enum Command {
 
     /// Send a 1-to-1 message (or file) and wait for real delivery confirmation.
     Send {
+        /// Optional message tag for receiver-side filtering.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        tag: Option<String>,
         /// Peer name from peers.json or raw 64-hex EndpointId.
         peer: String,
         #[command(flatten)]
@@ -159,7 +164,7 @@ enum Command {
     /// Wait for one incoming message from an allowed peer, print it, ack, and exit (124 on timeout).
     Recv {
         #[command(flatten)]
-        listen: ListenOpts,
+        listen: Subscription,
         /// Timeout in seconds (exit 124 when expired with no message).
         #[arg(long, default_value_t = 180)]
         timeout: u64,
@@ -168,7 +173,7 @@ enum Command {
     /// Stream incoming messages from allowed peers until interrupted or capped.
     Listen {
         #[command(flatten)]
-        listen: ListenOpts,
+        listen: Subscription,
         /// Exit after receiving this many messages.
         #[arg(long)]
         max: Option<usize>,
@@ -228,6 +233,15 @@ struct PayloadOpts {
     /// Explicit MIME content type.
     #[arg(long)]
     content_type: Option<String>,
+}
+
+#[derive(Args)]
+struct Subscription {
+    #[command(flatten)]
+    opts: ListenOpts,
+    /// Only show messages matching any of these tags (repeatable; default: all messages).
+    #[arg(long = "tag", value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    tags: Vec<String>,
 }
 
 #[derive(Args, Default)]
@@ -360,46 +374,50 @@ fn read_bounded_stdin(max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn write_ready_info(
-    ready_file: Option<&Path>,
-    ident: &LocalIdentity,
-    built: &BuiltEndpoint,
-) -> Result<()> {
-    let ips = built.local_addrs();
-    let relay_str = built
-        .home_relay()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "none".to_string());
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Ready {
+    name: String,
+    id: String,
+    relay: Option<String>,
+    addrs: Vec<String>,
+    online_ms: u128,
+}
 
-    if let Some(path) = ready_file {
-        let payload = json!({
-            "name": ident.name(),
-            "id": ident.id().to_string(),
-            "relay": built.home_relay().map(ToString::to_string),
-            "addrs": ips,
-            "online_ms": built.online_ms(),
-        });
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+impl Ready {
+    fn new(ident: &LocalIdentity, built: &BuiltEndpoint) -> Self {
+        Self {
+            name: ident.name().into(),
+            id: ident.id().to_string(),
+            relay: built.home_relay().map(ToString::to_string),
+            addrs: built.local_addrs(),
+            online_ms: built.online_ms(),
         }
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&payload)?)?;
-        #[cfg(windows)]
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path)?;
     }
 
-    eprintln!(
-        "READY name={} id={} relay={} addrs={} online_ms={}",
-        ident.name(),
-        ident.id(),
-        relay_str,
-        ips.join(","),
-        built.online_ms()
-    );
-    Ok(())
+    fn announce(&self, ready_file: Option<&Path>) -> Result<()> {
+        if let Some(path) = ready_file {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension("tmp");
+            fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+            #[cfg(windows)]
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp, path)?;
+        }
+
+        eprintln!(
+            "READY name={} id={} relay={} addrs={} online_ms={}",
+            self.name,
+            self.id,
+            self.relay.as_deref().unwrap_or("none"),
+            self.addrs.join(","),
+            self.online_ms
+        );
+        Ok(())
+    }
 }
 
 fn format_incoming_json(req: &IncomingRequest, saved_to: Option<&Path>) -> Value {
@@ -413,7 +431,7 @@ fn format_incoming_json(req: &IncomingRequest, saved_to: Option<&Path>) -> Value
             Some(base64::engine::general_purpose::STANDARD.encode(&req.body)),
         )
     };
-    json!({
+    let mut output = json!({
         "id": req.header.id,
         "kind": req.header.kind,
         "from": req.from_id.to_string(),
@@ -425,25 +443,30 @@ fn format_incoming_json(req: &IncomingRequest, saved_to: Option<&Path>) -> Value
         "body_b64": bytes_b64,
         "saved_to": saved_to.map(|p| p.display().to_string()),
         "paths": req.paths,
-    })
+    });
+    if let Some(tag) = &req.header.tag {
+        output["tag"] = json!(tag);
+    }
+    output
 }
 
 fn print_incoming_human(req: &IncomingRequest, saved_to: Option<&Path>) {
     let who = req.from_name.as_deref().unwrap_or("unknown");
     let short = &req.from_id.to_string()[..12];
+    let label = req.header.tag.as_ref().map_or_else(String::new, |t| format!(" tag={t:?}"));
     if let Some(path) = saved_to {
         println!(
-            "[{} {} ({short})] saved {} bytes -> {}",
+            "[{} {} ({short}){label}] saved {} bytes -> {}",
             req.header.id,
             who,
             req.body.len(),
             path.display()
         );
     } else if let Ok(s) = std::str::from_utf8(&req.body) {
-        println!("[{} {} ({short})] {}", req.header.id, who, s);
+        println!("[{} {} ({short}){label}] {}", req.header.id, who, s);
     } else {
         println!(
-            "[{} {} ({short})] <binary {} bytes filename={:?}>",
+            "[{} {} ({short}){label}] <binary {} bytes filename={:?}>",
             req.header.id,
             who,
             req.body.len(),
@@ -825,6 +848,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Command::Send {
+            tag,
             peer,
             payload,
             dial,
@@ -842,7 +866,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             )
             .await?;
 
-            let header = RequestHeader::new(RequestKind::Msg, content_type, filename)?;
+            let mut header = RequestHeader::new(RequestKind::Msg, content_type, filename)?;
+            header.tag = tag;
             let res = run_exchange(
                 &built,
                 &target,
@@ -968,101 +993,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
 
-        Command::Recv { listen, timeout } => {
+        cmd @ (Command::Recv { .. } | Command::Listen { .. }) => {
+            let (listen, max, timeout, once) = match cmd {
+                Command::Recv { listen, timeout } => (listen, Some(1), Some(timeout), true),
+                Command::Listen { listen, max, timeout } => (listen, max, timeout, false),
+                _ => unreachable!(),
+            };
             let ident = load_identity(&state_dir, cli.identity.as_deref())?;
             let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
-            let allowlist = Arc::new(Allowlist::from_directory(
-                &dir,
-                &listen.allow,
-                listen.allow_any,
-            )?);
-            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
-            let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
-            write_ready_info(listen.ready_file.as_deref(), &ident, &built)?;
-
-            let save_dir = listen.save_dir.clone();
-            let json_mode = cli.json;
-            let handler = Arc::new(move |req: IncomingRequest| {
-                let save_dir = save_dir.clone();
-                async move {
-                    if req.header.kind != RequestKind::Msg {
-                        return OutgoingResponse {
-                            header: ResponseHeader::err(
-                                req.header.id,
-                                "recv only accepts one-way messages (use serve for call)",
-                            ),
-                            body: Vec::new(),
-                        };
-                    }
-                    deliver_incoming_msg(&req, save_dir.as_deref(), json_mode)
-                }
-            });
-
-            let handled = accept_and_handle(
-                &built,
-                allowlist,
-                cli.max_bytes,
-                1,
-                Some(1),
-                Some(Duration::from_secs(timeout)),
-                handler,
-            )
-            .await?;
-            built.close(None).await;
-
-            if handled == 0 {
-                Ok(ExitCode::from(EXIT_TIMEOUT))
-            } else {
-                Ok(ExitCode::SUCCESS)
-            }
-        }
-
-        Command::Listen {
-            listen,
-            max,
-            timeout,
-        } => {
-            let ident = load_identity(&state_dir, cli.identity.as_deref())?;
-            let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
-            let allowlist = Arc::new(Allowlist::from_directory(
-                &dir,
-                &listen.allow,
-                listen.allow_any,
-            )?);
-            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
-            let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
-            write_ready_info(listen.ready_file.as_deref(), &ident, &built)?;
-
-            let save_dir = listen.save_dir.clone();
-            let json_mode = cli.json;
-            let handler = Arc::new(move |req: IncomingRequest| {
-                let save_dir = save_dir.clone();
-                async move {
-                    if req.header.kind != RequestKind::Msg {
-                        return OutgoingResponse {
-                            header: ResponseHeader::err(
-                                req.header.id,
-                                "listen only accepts one-way messages (use serve for call)",
-                            ),
-                            body: Vec::new(),
-                        };
-                    }
-                    deliver_incoming_msg(&req, save_dir.as_deref(), json_mode)
-                }
-            });
-
-            let _handled = accept_and_handle(
-                &built,
-                allowlist,
-                cli.max_bytes,
-                4,
-                max,
-                timeout.map(Duration::from_secs),
-                handler,
-            )
-            .await?;
-            built.close(None).await;
-            Ok(ExitCode::SUCCESS)
+            let relay = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
+            let allow = Allowlist::from_directory(&dir, &listen.opts.allow, listen.opts.allow_any)?;
+            let receiver = shared::Receiver::new(listen, allow, cli.max_bytes, cli.json);
+            let handled = receiver.run(&state_dir, &ident, &relay, max, timeout).await?;
+            Ok(if once && handled == 0 { ExitCode::from(EXIT_TIMEOUT) } else { ExitCode::SUCCESS })
         }
 
         Command::Serve {
@@ -1081,8 +1024,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 listen.allow_any,
             )?);
             let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
+            let _lock = shared::exclusive(&state_dir, &ident)?;
             let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
-            write_ready_info(listen.ready_file.as_deref(), &ident, &built)?;
+            Ready::new(&ident, &built).announce(listen.ready_file.as_deref())?;
 
             let save_dir = listen.save_dir.clone();
             let json_mode = cli.json;
