@@ -102,6 +102,19 @@ fn init_register_peers_and_distinct_identities() {
     assert!(id_out.status.success());
     assert_eq!(String::from_utf8_lossy(&id_out.stdout).trim(), id_a);
 
+    // The local default is visible, changeable, and separate from overrides.
+    let status = run_tmsg(&state, &peers, &[]);
+    let summary = String::from_utf8(status.stdout).unwrap();
+    assert!(summary.contains("Default device: alpha") && summary.contains("tmsg listen"));
+    assert!(run_tmsg(&state, &peers, &["default", "beta"]).status.success());
+    assert!(!run_tmsg(&state, &peers, &["default", "missing"]).status.success());
+    let out = run_tmsg(&state, &peers, &["--as", "alpha", "--json"]);
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["default"], "beta");
+    assert_eq!(status["active"], "alpha");
+    assert_eq!(status["file"], state.join("default").to_str().unwrap());
+    assert_eq!(String::from_utf8(run_tmsg(&state, &peers, &["default"]).stdout).unwrap().trim(), "beta");
+
     // Ensure peers.json never contains secret key bytes
     let peers_text = fs::read_to_string(&peers).unwrap();
     let secret_a = fs::read_to_string(state.join("keys/alpha.key")).unwrap();

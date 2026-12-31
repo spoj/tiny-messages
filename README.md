@@ -19,16 +19,18 @@ cargo install --path . --locked
 
 ## Quick start
 
+Run `tmsg` to see the default device and where its name is stored. `tmsg listen` receives all messages from allowed peers. `tmsg default` prints the saved name; `tmsg default <name>` selects an existing local identity. The setting is local (`<state-dir>/default`), not in the shared peer table. `--as` or `TMSG_AS` overrides it for a command.
+
 ```sh
 # 1. On machine A: create a default identity and register its public ID in ~/.config/tmsg/peers.json
 tmsg init alice --default --register
 
-# 2. Create additional per-program identities on the same machine (distinct EndpointIds)
-tmsg init worker --register
+# 2. On machine B: set up its own device identity
+tmsg init worker --default --register
 
 # 3. Sync ~/.config/tmsg/peers.json across machines, then message in real time:
 # Receiver:
-tmsg recv --as worker --allow alice --json
+tmsg listen
 # Sender:
 printf 'build passed' | tmsg send worker -
 ```
@@ -62,6 +64,7 @@ Private keys are stored under `~/.local/state/tmsg/keys/<name>.key` (Unix, `0600
 
 ```sh
 tmsg init <name> [--register] [--default] [--peer-relay URL] [--note TEXT]
+tmsg default [name]
 tmsg id [--as NAME] [--json]
 tmsg register [--as NAME] [--alias PEER] [--peer-relay URL] [--note TEXT]
 tmsg unregister <name>

@@ -18,7 +18,7 @@ use std::{
 use tiny_messages::{
     identity::{
         LocalIdentity, default_state_dir, init_identity, list_identities, load_identity,
-        read_default_identity_name, validate_name,
+        default_name_path, read_default_identity_name, set_default_identity, validate_name,
     },
     net::{
         BuiltEndpoint, ExchangeOpts, IncomingRequest, OutgoingResponse, RelaySetting,
@@ -41,10 +41,10 @@ const EXIT_TIMEOUT: u8 = 124;
     name = "tmsg",
     version,
     about = "Real-time, post-quantum encrypted 1-to-1 messaging over Iroh",
-    after_help = "Examples:\n  tmsg init alice --default --register\n  tmsg listen --as worker --json\n  printf 'hello' | tmsg send worker -\n  printf '{\"cmd\":\"status\"}' | tmsg call svc -"
+    after_help = "Run tmsg to see this device and its local setting.\n\nExamples:\n  tmsg listen\n  tmsg send worker --text hello\n  tmsg listen --tag review\n  tmsg send worker --tag review --text ready\n  tmsg init alice --default --register"
 )]
 struct Cli {
-    /// Local identity name (defaults to TMSG_AS or <state-dir>/default).
+    /// Override this device for one command (default: TMSG_AS or the name shown by tmsg).
     #[arg(long = "as", env = "TMSG_AS", global = true, value_name = "NAME")]
     identity: Option<String>,
 
@@ -69,12 +69,12 @@ struct Cli {
     json: bool,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Generate (or load) a per-program Iroh identity key locally.
+    /// Create or load a local device or service identity.
     Init {
         /// Identity name ([a-z0-9._-], e.g. alice, worker, reviewer).
         name: String,
@@ -97,6 +97,9 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+
+    /// Show or change this device's default (an existing local identity).
+    Default { name: Option<String> },
 
     /// Print the active local identity's Iroh EndpointId.
     Id,
@@ -170,7 +173,7 @@ enum Command {
         timeout: u64,
     },
 
-    /// Stream incoming messages from allowed peers until interrupted or capped.
+    /// Listen on this device for all allowed messages, optionally filtering by tag.
     Listen {
         #[command(flatten)]
         listen: Subscription,
@@ -613,7 +616,44 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     };
     let explicit_peers = resolve_explicit_peers(&cli.peers);
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        let default = read_default_identity_name(&state_dir)?;
+        let active = cli.identity.as_ref().or(default.as_ref());
+        let file = default_name_path(&state_dir);
+        if cli.json {
+            println!("{}", json!({ "default": default, "active": active, "file": file }));
+        } else {
+            println!("Default device: {}", default.as_deref().unwrap_or("(not set)"));
+            println!("Local setting:  {}", file.display());
+            if active != default.as_ref() {
+                println!("Active override: {}", active.unwrap());
+            }
+            if active.is_some() {
+                println!("\n  tmsg listen                 Receive all allowed messages");
+                println!("  tmsg send <peer> --text …   Send a message");
+            } else {
+                println!("\n  tmsg init <name> --default --register");
+            }
+            println!("  tmsg default <name>         Select an existing local identity");
+            println!("  tmsg --help                 Show all commands");
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command {
+        Command::Default { name } => {
+            if let Some(name) = name {
+                load_identity(&state_dir, Some(&name))?;
+                set_default_identity(&state_dir, &name)?;
+            }
+            let name = read_default_identity_name(&state_dir)?
+                .context("no default device; run 'tmsg init <name> --default --register'")?;
+            if cli.json {
+                println!("{}", json!({ "default": name, "file": default_name_path(&state_dir) }));
+            } else {
+                println!("{name}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Init {
             name,
             register,

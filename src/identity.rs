@@ -86,7 +86,7 @@ fn key_path(state_dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(keys_dir(state_dir).join(format!("{name}.key")))
 }
 
-fn default_name_path(state_dir: &Path) -> PathBuf {
+pub fn default_name_path(state_dir: &Path) -> PathBuf {
     state_dir.join("default")
 }
 
@@ -199,16 +199,15 @@ pub fn set_default_identity(state_dir: &Path, name: &str) -> Result<()> {
 
 pub fn read_default_identity_name(state_dir: &Path) -> Result<Option<String>> {
     let path = default_name_path(state_dir);
-    if !path.exists() {
-        return Ok(None);
+    if path.exists() {
+        let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            validate_name(trimmed)?;
+            return Ok(Some(trimmed.to_string()));
+        }
     }
-    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    validate_name(trimmed)?;
-    Ok(Some(trimmed.to_string()))
+    Ok(key_path(state_dir, "default")?.exists().then(|| "default".into()))
 }
 
 fn resolve_identity_name(state_dir: &Path, explicit: Option<&str>) -> Result<String> {
@@ -218,10 +217,6 @@ fn resolve_identity_name(state_dir: &Path, explicit: Option<&str>) -> Result<Str
     }
     if let Some(def) = read_default_identity_name(state_dir)? {
         return Ok(def);
-    }
-    let fallback = key_path(state_dir, "default")?;
-    if fallback.exists() {
-        return Ok("default".to_string());
     }
     bail!(
         "no local identity selected (pass --as <name>, set TMSG_AS, or run 'tmsg init <name> --default --register')"
