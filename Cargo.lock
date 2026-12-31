@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "tiny-messages"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
