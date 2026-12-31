@@ -639,6 +639,79 @@ fn listen_max_two_and_retry_before_server_ready() {
 }
 
 #[test]
+fn tags_route_to_matching_local_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let peers = dir.path().join("peers.json");
+    for name in ["sender", "listener"] {
+        let out = run_tmsg(&state, &peers, &["init", name, "--register"]);
+        assert!(out.status.success(), "init {name}: {out:?}");
+    }
+
+    let start = |name: &str, args: &[&str]| {
+        let ready_file = dir.path().join(format!("{name}.json"));
+        let child = Command::new(tmsg_bin())
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--peers")
+            .arg(&peers)
+            .args(["--as", "listener", "--relay", "none", "--json"])
+            .args(args)
+            .args(["--timeout", "15", "--ready-file"])
+            .arg(&ready_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let guard = ChildGuard::new(child);
+        (guard, wait_ready(&ready_file, Duration::from_secs(10)))
+    };
+    let (all, ready) = start("all", &["listen", "--max", "4"]);
+    let (filtered, filtered_ready) = start(
+        "filtered",
+        &[
+            "listen", "--max", "2", "--tag", "build", "--tag", "deploy", "--tag", "build",
+        ],
+    );
+    let (one, one_ready) = start("one", &["recv", "--tag", "audit", "--tag", "build"]);
+    assert_eq!(filtered_ready["addrs"], ready["addrs"]);
+    assert_eq!(one_ready["addrs"], ready["addrs"]);
+
+    let addr = first_addr(&ready);
+    let messages = [
+        ("untagged", None),
+        ("not an exact match", Some("build-extra")),
+        ("build message", Some("build")),
+        ("deploy message", Some("deploy")),
+    ];
+    for (text, tag) in messages {
+        let mut args = vec!["--as", "sender", "--relay", "none", "send", "listener"];
+        args.extend(["--text", text, "--addr", &addr, "--timeout", "5"]);
+        if let Some(tag) = tag {
+            args.extend(["--tag", tag]);
+        }
+        let out = run_tmsg(&state, &peers, &args);
+        assert!(out.status.success(), "send {text}: {out:?}");
+    }
+
+    let check = |guard: ChildGuard, expected: &[(&str, Option<&str>)]| {
+        let out = guard.wait_with_output();
+        assert!(out.status.success(), "receiver: {out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), expected.len(), "{stdout}");
+        for (line, &(text, tag)) in lines.into_iter().zip(expected) {
+            let msg: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(msg["text"], text);
+            assert_eq!(msg.get("tag"), tag.map(Value::from).as_ref());
+        }
+    };
+    check(one, &messages[2..3]);
+    check(filtered, &messages[2..]);
+    check(all, &messages);
+}
+
+#[test]
 #[ignore = "requires live internet access to n0 aps1-1 and usw1-1 relays"]
 fn live_cross_relay_aps1_to_usw1() {
     let dir = tempfile::tempdir().unwrap();
