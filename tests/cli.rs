@@ -11,12 +11,14 @@ fn tmsg_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tmsg"))
 }
 
+fn tmsg_command(state: &Path, peers: &Path) -> Command {
+    let mut cmd = Command::new(tmsg_bin());
+    cmd.arg("--state-dir").arg(state).arg("--peers").arg(peers);
+    cmd
+}
+
 fn run_tmsg(state: &Path, peers: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(tmsg_bin())
-        .arg("--state-dir")
-        .arg(state)
-        .arg("--peers")
-        .arg(peers)
+    tmsg_command(state, peers)
         .args(extra)
         .output()
         .expect("run tmsg")
@@ -60,6 +62,18 @@ impl ChildGuard {
     fn wait_with_output(mut self) -> std::process::Output {
         self.0.take().unwrap().wait_with_output().unwrap()
     }
+    fn wait_for_exit(mut self, timeout: Duration) -> std::process::Output {
+        let deadline = Instant::now() + timeout;
+        while self.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "listener did not exit at --max");
+            thread::sleep(Duration::from_millis(25));
+        }
+        self.wait_with_output()
+    }
+    fn stop_with_output(mut self) -> std::process::Output {
+        self.0.as_mut().unwrap().kill().unwrap();
+        self.wait_with_output()
+    }
 }
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -68,6 +82,27 @@ impl Drop for ChildGuard {
             let _ = c.wait();
         }
     }
+}
+
+fn start_local_receiver(
+    cmd: &mut Command,
+    identity: &str,
+    ready_file: &Path,
+    timeout_secs: &str,
+    args: &[&str],
+) -> (ChildGuard, Value) {
+    let (&subcommand, args) = args.split_first().unwrap();
+    let child = cmd
+        .args(["--as", identity, "--relay", "none", "--json", subcommand])
+        .args(["--timeout", timeout_secs, "--ready-file"])
+        .arg(ready_file)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let guard = ChildGuard::new(child);
+    (guard, wait_ready(ready_file, Duration::from_secs(10)))
 }
 
 #[test]
@@ -662,22 +697,13 @@ fn tags_route_to_matching_local_listeners() {
     }
 
     let start_as = |identity: &str, name: &str, args: &[&str]| {
-        let ready_file = dir.path().join(format!("{name}.json"));
-        let child = Command::new(tmsg_bin())
-            .arg("--state-dir")
-            .arg(&state)
-            .arg("--peers")
-            .arg(&peers)
-            .args(["--as", identity, "--relay", "none", "--json"])
-            .args(args)
-            .args(["--timeout", "15", "--ready-file"])
-            .arg(&ready_file)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let guard = ChildGuard::new(child);
-        (guard, wait_ready(&ready_file, Duration::from_secs(10)))
+        start_local_receiver(
+            &mut tmsg_command(&state, &peers),
+            identity,
+            &dir.path().join(format!("{name}.json")),
+            "15",
+            args,
+        )
     };
     let start = |name: &str, args: &[&str]| start_as("listener", name, args);
     let (all, ready) = start("all", &["listen", "--max", "4"]);
@@ -757,6 +783,187 @@ fn tags_route_to_matching_local_listeners() {
     check(remote, &[("remote", None)]);
     from_local(&["listener", "--text", "self", "--tag", "hc"]);
     check(local, &[("self", Some("hc"))]);
+}
+
+#[test]
+fn tagged_calls_share_an_endpoint_without_reaching_chat() {
+    for serve_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let peers = dir.path().join("peers.json");
+        let handler_log = dir.path().join("handler.log");
+        for name in ["alice", "mallory", "worker"] {
+            let out = run_tmsg(&state, &peers, &["init", name, "--register"]);
+            assert!(out.status.success(), "init {name}: {out:?}");
+        }
+
+        let start = |identity: &str, name: &str, args: &[&str]| {
+            start_local_receiver(
+                tmsg_command(&state, &peers).env("TMSG_TEST_HANDLER_LOG", &handler_log),
+                identity,
+                &dir.path().join(format!("{name}.json")),
+                "30",
+                args,
+            )
+        };
+        let serve = |name: &str, opts: &[&str]| {
+            let mut args = vec!["serve"];
+            args.extend_from_slice(opts);
+            #[cfg(unix)]
+            args.extend([
+                "--exec",
+                "/bin/sh",
+                "--",
+                "-c",
+                r#"cat >> "$TMSG_TEST_HANDLER_LOG"; printf '\000\377bin'"#,
+            ]);
+            #[cfg(windows)]
+            args.extend([
+                "--exec", "powershell.exe", "--", "-NoProfile", "-NonInteractive", "-Command",
+                "[IO.File]::AppendAllText($env:TMSG_TEST_HANDLER_LOG, [Console]::In.ReadToEnd()); [Console]::OpenStandardOutput().Write([byte[]](0,255,98,105,110),0,5)",
+            ]);
+            start("worker", name, &args)
+        };
+        let tagged = || serve("exec", &["--tag", "exec", "--allow", "alice", "--max", "2"]);
+        let chat = || start("worker", "chat", &["listen"]);
+        let ((exec, exec_ready), (chat, chat_ready)) = if serve_first {
+            let exec = tagged();
+            (exec, chat())
+        } else {
+            let chat = chat();
+            (tagged(), chat)
+        };
+        let (filtered, filtered_ready) = start("worker", "filtered", &["listen", "--tag", "exec"]);
+        assert_eq!(exec_ready["addrs"], chat_ready["addrs"]);
+        assert_eq!(filtered_ready["addrs"], chat_ready["addrs"]);
+        let addr = first_addr(&chat_ready);
+        let (_caller, _) = start("alice", "caller", &["listen"]);
+
+        let duplicate = run_tmsg(
+            &state,
+            &peers,
+            &[
+                "--as",
+                "worker",
+                "--relay",
+                "none",
+                "serve",
+                "--tag",
+                "exec",
+                "--allow",
+                "mallory",
+                "--timeout",
+                "1",
+                "--exec",
+                "never-invoked",
+            ],
+        );
+        assert!(
+            !duplicate.status.success()
+                && String::from_utf8_lossy(&duplicate.stderr).contains("already registered"),
+            "duplicate service: {duplicate:?}"
+        );
+
+        let exchange = |identity: &str, verb: &str, opts: &[&str]| {
+            tmsg_command(&state, &peers)
+                .args(["--as", identity, "--relay", "none"])
+                .args([verb, "worker", "--timeout", "5"])
+                .args(opts)
+                .output()
+                .expect("run tmsg")
+        };
+        for (caller, tag) in [
+            ("alice", None),
+            ("alice", Some("Exec")),
+            ("mallory", Some("exec")),
+        ] {
+            let mut opts = vec!["--addr", &addr, "--text", "rejected;"];
+            if let Some(tag) = tag {
+                opts.extend(["--tag", tag]);
+            }
+            let out = exchange(caller, "call", &opts);
+            assert!(
+                !out.status.success(),
+                "unexpected reply to {caller} {tag:?}: {out:?}"
+            );
+        }
+        // An authorized caller's plain message goes only to chat. Mallory is also
+        // authorized for chat on this endpoint, but not for calls to the handler.
+        for caller in ["alice", "mallory"] {
+            let out = exchange(
+                caller,
+                "send",
+                &["--addr", &addr, "--tag", "exec", "--text", caller],
+            );
+            assert!(out.status.success(), "chat send from {caller}: {out:?}");
+        }
+
+        let (legacy, legacy_ready) = serve("legacy", &["--allow", "worker", "--max", "1"]);
+        assert_eq!(legacy_ready["addrs"], exec_ready["addrs"]);
+        // No direct address: a device can only call itself through its active
+        // shared endpoint. A wrong tag must not select the untagged handler.
+        let out = exchange(
+            "worker",
+            "call",
+            &["--tag", "missing", "--text", "rejected;"],
+        );
+        assert!(
+            !out.status.success(),
+            "tag fell back to the untagged handler: {out:?}"
+        );
+        let out = exchange("worker", "call", &["--text", "self;"]);
+        assert!(out.status.success(), "self-call: {out:?}");
+        assert_eq!(out.stdout, b"\0\xffbin");
+        let out = legacy.wait_for_exit(Duration::from_secs(5));
+        assert!(out.status.success(), "untagged serve: {out:?}");
+
+        let out = exchange(
+            "alice",
+            "call",
+            &["--addr", &addr, "--tag", "exec", "--text", "raw;"],
+        );
+        assert!(out.status.success(), "raw reply: {out:?}");
+        assert_eq!(out.stdout, b"\0\xffbin");
+        let out = exchange(
+            "alice",
+            "call",
+            &[
+                "--addr", &addr, "--tag", "exec", "--text", "json;", "--json",
+            ],
+        );
+        assert!(out.status.success(), "JSON reply: {out:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["status"], 0);
+        assert_eq!(reply["content_type"], "application/octet-stream");
+        assert_eq!(reply["text"], Value::Null);
+        assert_eq!(reply["body_b64"], "AP9iaW4=");
+
+        let out = exec.wait_for_exit(Duration::from_secs(5));
+        assert!(out.status.success(), "tagged serve: {out:?}");
+        assert!(
+            out.stdout.is_empty(),
+            "unexpected tagged serve output: {out:?}"
+        );
+        assert_eq!(fs::read(&handler_log).unwrap(), b"self;raw;json;");
+        for receiver in [chat, filtered] {
+            let out = receiver.stop_with_output();
+            let messages: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                messages.len(),
+                2,
+                "chat received a call or missed a send: {out:?}"
+            );
+            for (msg, caller) in messages.iter().zip(["alice", "mallory"]) {
+                assert_eq!(msg["from_name"], caller);
+                assert_eq!(msg["text"], caller);
+                assert_eq!(msg["tag"], "exec");
+            }
+        }
+    }
 }
 
 #[test]
