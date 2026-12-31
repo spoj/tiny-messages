@@ -344,13 +344,29 @@ where
     F: Fn(IncomingRequest) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = OutgoingResponse> + Send + 'static,
 {
+    let slots = std::sync::atomic::AtomicUsize::new(max_requests.unwrap_or(usize::MAX));
     accept_filtered(
         built, move |id| Some((allowlist.is_allowed(id)?, max_bytes)), concurrency, max_requests,
         idle_timeout, tokio::sync::mpsc::channel(1).1, move |req| {
-            let reply = handler(req);
-            async move { (reply.await, true) }
+            let handler = handler.clone();
+            let counted = reserve(&slots);
+            async move {
+                if counted { return (handler(req).await, true); }
+                (OutgoingResponse {
+                    header: ResponseHeader::err(req.header.id, "receive limit reached"),
+                    body: Vec::new(),
+                }, false)
+            }
         },
     ).await
+}
+
+/// Reserve a slot before dispatch. The completion counts only after the
+/// response is written, so concurrent arrivals cannot overrun a receive limit.
+pub fn reserve(slots: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    #[allow(deprecated)] // try_update is newer than our Rust 1.91 MSRV.
+    slots.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
 }
 
 /// An in-process delivery returns whether it consumed one receive slot.
@@ -374,6 +390,8 @@ where
     let handler = Arc::new(handler);
     let endpoint = &built.endpoint;
     let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let active = Arc::new(tokio::sync::RwLock::new(()));
+    let (completed, mut completions) = tokio::sync::mpsc::unbounded_channel();
     let mut handled: usize = 0;
     let deadline = idle_timeout.map(|d| Instant::now() + d);
     let mut tasks = tokio::task::JoinSet::new();
@@ -385,6 +403,7 @@ where
             break;
         }
 
+        while tasks.try_join_next().is_some() {}
         let expired = async {
             match deadline {
                 Some(dl) => tokio::time::sleep_until(dl.into()).await,
@@ -393,9 +412,20 @@ where
         };
         let incoming_opt = tokio::select! {
             _ = expired => break,
-            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::signal::ctrl_c() => return Ok(handled),
+            Some(()) = completions.recv() => {
+                handled += 1;
+                continue;
+            }
             Some(deliver) = local.recv() => {
-                handled += usize::from(deliver.await);
+                let completed = completed.clone();
+                let guard = active.clone().read_owned().await;
+                tasks.spawn(async move {
+                    let _guard = guard;
+                    if deliver.await && max_requests.is_some() {
+                        let _ = completed.send(());
+                    }
+                });
                 continue;
             }
             incoming = endpoint.accept() => incoming,
@@ -420,60 +450,8 @@ where
             continue;
         };
 
-        if let Some(limit) = max_requests {
-            let paths = describe_paths(&conn);
-            while handled < limit {
-                let bi = if let Some(dl) = deadline {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    match tokio::time::timeout(rem, conn.accept_bi()).await {
-                        Ok(Ok(pair)) => pair,
-                        _ => break,
-                    }
-                } else {
-                    match conn.accept_bi().await {
-                        Ok(pair) => pair,
-                        Err(_) => break,
-                    }
-                };
-                let (mut send, mut recv) = bi;
-                let (req_hdr, body): (RequestHeader, Vec<u8>) =
-                    match read_frame(&mut recv, max_bytes).await {
-                        Ok(v) => v,
-                        Err(_) => break,
-                    };
-                if req_hdr.v != PROTOCOL_VERSION {
-                    let resp = ResponseHeader::err(req_hdr.id, "unsupported protocol version");
-                    let _ = write_frame(&mut send, &resp, &[]).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-                    continue;
-                }
-                if req_hdr.kind == RequestKind::Ping {
-                    let resp = ResponseHeader::ok(req_hdr.id);
-                    let _ = write_frame(&mut send, &resp, &body).await;
-                    let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-                    continue;
-                }
-                let (out, counted) = handler(IncomingRequest {
-                    from_id: remote_id,
-                    from_name: from_name.clone(),
-                    header: req_hdr,
-                    body,
-                    paths: paths.clone(),
-                })
-                .await;
-                let _ = write_frame(&mut send, &out.header, &out.body).await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
-                handled += usize::from(counted);
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-            continue;
-        }
-
-        // Unbounded server mode: reap finished connection tasks so long-running `serve` never leaks.
-        while tasks.try_join_next().is_some() {}
+        let completed = completed.clone();
+        let active = active.clone();
         let sem_c = sem.clone();
         let handler_c = handler.clone();
         tasks.spawn(async move {
@@ -484,6 +462,8 @@ where
                     Err(_) => break,
                 };
                 let handler_s = handler_c.clone();
+                let completed = completed.clone();
+                let active = active.clone();
                 let from_name_s = from_name.clone();
                 let paths_s = paths.clone();
                 tokio::spawn(async move {
@@ -505,7 +485,8 @@ where
                         let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
                         return;
                     }
-                    let (out, _) = handler_s(IncomingRequest {
+                    let Ok(_guard) = active.try_read() else { return };
+                    let (out, counted) = handler_s(IncomingRequest {
                         from_id: remote_id,
                         from_name: from_name_s,
                         header: req_hdr,
@@ -515,11 +496,16 @@ where
                     .await;
                     let _ = write_frame(&mut send, &out.header, &out.body).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+                    if counted && max_requests.is_some() {
+                        let _ = completed.send(());
+                    }
                 });
             }
         });
     }
 
-    while tasks.try_join_next().is_some() {}
+    // A receiver's timeout/limit stops intake, not replies already in flight
+    // for other local subscribers.
+    let _drained = active.write().await;
     Ok(handled)
 }

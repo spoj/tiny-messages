@@ -1,13 +1,19 @@
 //! The first receiver owns Iroh. Others subscribe over loopback and compete
 //! for the same OS lock on EOF, so there's no daemon or stale PID to clean up.
 use super::*;
-use std::{fs::File, io::ErrorKind::*, net::Ipv4Addr, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::ErrorKind::*,
+    net::Ipv4Addr,
+    sync::{Mutex, atomic::AtomicUsize},
+};
 use tiny_messages::{
-    net::{ExchangeResult, LocalDelivery, accept_filtered},
+    net::{ExchangeResult, LocalDelivery, accept_filtered, reserve},
     peers::ResolvedTarget,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     time::{Instant, sleep, timeout},
@@ -29,23 +35,29 @@ fn address(dir: &Path, ident: &LocalIdentity) -> PathBuf {
     dir.join("keys").join(format!("{}.local", ident.id()))
 }
 
-pub(super) fn exclusive(dir: &Path, ident: &LocalIdentity) -> Result<File> {
-    let path = address(dir, ident);
-    let owner = lock(&path)?.context("identity already listening; serve requires a separate identity")?;
-    fs::write(path, "serve")?;
-    Ok(owner)
+// Distinguish older, message-only shared listeners before sending any payload.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Address {
+    port: u16,
+    key: [u8; 32],
+}
+
+fn rendezvous(path: &Path) -> Result<Option<Address>> {
+    let data = fs::read(path).unwrap_or_default();
+    ensure!(!data.starts_with(b"[") && data != b"serve", "restart the pre-2.2 listener first");
+    Ok(serde_json::from_slice(&data).ok())
 }
 
 // Both sides prove access to the private rendezvous file before exchanging
 // metadata. Send bodies separately, without JSON expansion.
-async fn write_json(s: &mut TcpStream, value: &impl serde::Serialize) -> Result<()> {
+async fn write_json(s: &mut (impl AsyncWrite + Unpin), value: &impl serde::Serialize) -> Result<()> {
     let data = serde_json::to_vec(value)?;
     s.write_u32(data.len().try_into()?).await?;
     s.write_all(&data).await?;
     Ok(())
 }
 
-async fn read_json<T: serde::de::DeserializeOwned>(s: &mut TcpStream) -> Result<T> {
+async fn read_json<T: serde::de::DeserializeOwned>(s: &mut (impl AsyncRead + Unpin)) -> Result<T> {
     let len = s.read_u32().await? as usize;
     ensure!(len <= DEFAULT_MAX_BYTES, "oversize local header");
     let mut data = vec![0; len];
@@ -53,7 +65,27 @@ async fn read_json<T: serde::de::DeserializeOwned>(s: &mut TcpStream) -> Result<
     Ok(serde_json::from_slice(&data)?)
 }
 
-async fn connect(port: u16, key: [u8; 32]) -> Result<TcpStream> {
+async fn read_body(s: &mut (impl AsyncRead + Unpin), len: usize, limit: usize) -> Result<Vec<u8>> {
+    ensure!(len <= limit, "oversize local payload");
+    let mut body = vec![0; len];
+    s.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+async fn write_exchange(s: &mut TcpStream, result: Result<ExchangeResult>) -> Result<()> {
+    let mut body = vec![];
+    let meta = result
+        .map(|mut r| {
+            body = std::mem::take(&mut r.body);
+            r
+        })
+        .map_err(|e| format!("{e:#}"));
+    write_json(s, &(meta, body.len())).await?;
+    s.write_all(&body).await?;
+    Ok(())
+}
+
+async fn connect(Address { port, key }: Address) -> Result<TcpStream> {
     let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     s.set_nodelay(true)?;
     s.write_all(&key[..16]).await?;
@@ -95,10 +127,8 @@ impl Message {
                     return Ok(None);
                 }
             } else {
-                let data = fs::read(&path)?;
-                ensure!(data != b"serve", "cannot send as an active serve identity");
-                if let Ok((port, key)) = serde_json::from_slice(&data)
-                    && let Ok(s) = timeout(LOCAL_TIMEOUT, connect(port, key)).await?
+                if let Some(addr) = rendezvous(&path)?
+                    && let Ok(s) = timeout(LOCAL_TIMEOUT, connect(addr)).await?
                 {
                     return Ok(Some(s));
                 }
@@ -119,13 +149,18 @@ impl Message {
         body: &[u8],
     ) -> Result<ExchangeResult> {
         if let Some(mut s) = self.listener(dir, ident).await? {
-            s.write_u8(1).await?;
-            write_json(&mut s, self).await?;
-            s.write_all(body).await?;
             let wait =
                 Duration::from_secs(self.dial.timeout.max(self.dial.retry).saturating_add(self.dial.timeout));
-            let result: Result<ExchangeResult, String> = timeout(wait, read_json(&mut s)).await??;
-            return result.map_err(anyhow::Error::msg);
+            return timeout(wait, async {
+                s.write_u8(1).await?;
+                write_json(&mut s, self).await?;
+                s.write_all(body).await?;
+                let (meta, len): (Result<ExchangeResult, String>, usize) = read_json(&mut s).await?;
+                let mut result = meta.map_err(anyhow::Error::msg)?;
+                result.body = read_body(&mut s, len, self.max_bytes).await?;
+                Ok(result)
+            })
+            .await?;
         }
         let built =
             build_endpoint(ident, relay, false, Duration::from_secs(self.dial.timeout.max(5))).await?;
@@ -140,17 +175,25 @@ struct Filter {
     allow: Allowlist,
     tags: Vec<String>,
     max_bytes: usize,
+    service: bool,
 }
 
 impl Filter {
     fn matches(&self, req: &IncomingRequest) -> bool {
-        req.body.len() <= self.max_bytes
-            && self.allow.is_allowed(&req.from_id).is_some()
-            && (self.tags.is_empty() || req.header.tag.as_ref().is_some_and(|t| self.tags.contains(t)))
+        if req.body.len() > self.max_bytes || self.allow.is_allowed(&req.from_id).is_none() {
+            return false;
+        }
+        let tagged = req.header.tag.as_ref().is_some_and(|t| self.tags.contains(t));
+        match req.header.kind {
+            RequestKind::Msg => self.tags.is_empty() || (!self.service && tagged),
+            RequestKind::Req => self.service && self.tags.is_empty() && req.header.tag.is_none(),
+            RequestKind::TaggedReq => self.service && tagged,
+            RequestKind::Ping => false,
+        }
     }
 }
 
-type Delivery = (Arc<IncomingRequest>, oneshot::Sender<bool>);
+type Delivery = (Arc<IncomingRequest>, oneshot::Sender<OutgoingResponse>);
 type Clients = Arc<Mutex<Vec<(Filter, mpsc::Sender<Delivery>)>>>;
 
 #[derive(Clone)]
@@ -176,12 +219,9 @@ impl Hub {
         .await??;
         if send {
             let msg: Message = read_json(&mut s).await?;
-            ensure!(msg.header.kind == RequestKind::Msg && msg.len <= msg.max_bytes, "invalid send");
-            let mut body = vec![0; msg.len];
-            s.read_exact(&mut body).await?;
+            let body = read_body(&mut s, msg.len, msg.max_bytes).await?;
             if msg.target.id.to_string() != self.ready.id {
-                let result = msg.exchange(&self.built, &body).await.map_err(|e| format!("{e:#}"));
-                return write_json(&mut s, &result).await;
+                return write_exchange(&mut s, msg.exchange(&self.built, &body).await).await;
             }
             // Iroh cannot dial itself. Count same-device delivery in the same
             // loop as remote delivery so recv and --max cannot overrun.
@@ -195,70 +235,137 @@ impl Hub {
             let job: LocalDelivery = Box::pin(async move {
                 let paths = req.paths.clone();
                 let (reply, counted) = self.owner.fanout(req, self.clients).await;
-                let result = Ok::<_, String>(ExchangeResult {
+                let result = Ok(ExchangeResult {
                     id: reply.header.id.clone(),
                     response: reply.header,
-                    body: vec![],
+                    body: reply.body,
                     connect_ms: 0,
                     paths,
                 });
-                let _ = write_json(&mut s, &result).await;
+                let _ = write_exchange(&mut s, result).await;
                 counted
             });
             let _ = self.local.send(job).await;
             return Ok(());
         }
 
-        let filter = read_json(&mut s).await?;
+        let filter: Filter = read_json(&mut s).await?;
         let (tx, mut rx) = mpsc::channel(CONCURRENCY);
-        {
+        let limit = filter.max_bytes;
+        let registered = {
             let mut peers = self.clients.lock().unwrap();
             peers.retain(|(_, tx)| !tx.is_closed());
-            peers.push((filter, tx));
+            let taken = |f: &Filter| f.service && f.tags == filter.tags;
+            if filter.service && (taken(&self.owner.filter) || peers.iter().any(|(f, _)| taken(f))) {
+                Err("service tag already registered")
+            } else {
+                peers.push((filter, tx));
+                Ok(&self.ready)
+            }
+        };
+        write_json(&mut s, &registered).await?;
+        if registered.is_err() {
+            return Ok(());
         }
-        write_json(&mut s, &self.ready).await?;
-        loop {
-            let Some((req, ack)) = (tokio::select! {
-                msg = rx.recv() => msg,
-                _ = s.read_u8() => None, // subscriber exited
-            }) else {
-                return Ok(());
-            };
-            timeout(LOCAL_TIMEOUT, async {
-                write_json(&mut s, &(&*req, req.body.len())).await?;
-                s.write_all(&req.body).await?;
-                let _ = ack.send(s.read_u8().await? != 0);
-                Ok::<_, anyhow::Error>(())
-            })
-            .await??;
+
+        // Calls may finish out of order. Correlate on a local sequence, never
+        // the message ID chosen by the remote peer.
+        let (mut read, mut write) = s.into_split();
+        let pending = Mutex::new(HashMap::new());
+        let send = async {
+            let mut seq = 0u64;
+            while let Some((req, reply)) = rx.recv().await {
+                seq += 1;
+                pending.lock().unwrap().insert(seq, reply);
+                write_json(&mut write, &(seq, &*req, req.body.len())).await?;
+                write.write_all(&req.body).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let receive = async {
+            loop {
+                let (seq, header, len): (u64, ResponseHeader, usize) = read_json(&mut read).await?;
+                let body = read_body(&mut read, len, limit).await?;
+                let reply = pending.lock().unwrap().remove(&seq).context("unknown subscriber reply")?;
+                let _ = reply.send(OutgoingResponse { header, body });
+            }
+        };
+        tokio::select! {
+            result = send => result,
+            result = receive => result,
         }
     }
+}
+
+pub(super) struct Handler {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub ident: LocalIdentity,
+    pub concurrency: usize,
 }
 
 pub(super) struct Receiver {
     filter: Filter,
     opts: ListenOpts,
     json: bool,
+    handler: Option<Handler>,
+    slots: AtomicUsize,
+    permits: tokio::sync::Semaphore,
 }
 
 impl Receiver {
-    pub fn new(listen: Subscription, allow: Allowlist, max_bytes: usize, json: bool) -> Self {
-        Self { filter: Filter { allow, tags: listen.tags, max_bytes }, opts: listen.opts, json }
+    pub fn new(
+        listen: Subscription,
+        allow: Allowlist,
+        max_bytes: usize,
+        json: bool,
+        handler: Option<Handler>,
+    ) -> Self {
+        let filter = Filter { allow, tags: listen.tags, max_bytes, service: handler.is_some() };
+        let permits = tokio::sync::Semaphore::new(handler.as_ref().map_or(CONCURRENCY, |h| h.concurrency));
+        Self { filter, opts: listen.opts, json, handler, slots: AtomicUsize::new(usize::MAX), permits }
     }
 
-    fn deliver(&self, req: &mut IncomingRequest) -> OutgoingResponse {
+    fn concurrency(&self) -> usize {
+        self.handler.as_ref().map_or(CONCURRENCY, |h| h.concurrency)
+    }
+
+    async fn deliver(&self, req: &mut IncomingRequest) -> OutgoingResponse {
         req.from_name = self.filter.allow.is_allowed(&req.from_id).flatten();
-        deliver_incoming_msg(req, self.opts.save_dir.as_deref(), self.json)
+        if req.header.kind == RequestKind::Msg {
+            return deliver_incoming_msg(req, self.opts.save_dir.as_deref(), self.json);
+        }
+        let h = self.handler.as_ref().expect("only a matching service receives calls");
+        run_exec_handler(&h.program, &h.args, &h.ident, req, self.filter.max_bytes).await
     }
 
     async fn fanout(self: Arc<Self>, mut req: IncomingRequest, clients: Clients) -> (OutgoingResponse, bool) {
-        let reject =
-            |msg| OutgoingResponse { header: ResponseHeader::err(req.header.id.clone(), msg), body: vec![] };
-        if req.header.kind != RequestKind::Msg {
-            return (reject("use serve for call"), false);
+        let call = req.header.kind != RequestKind::Msg;
+        let matches = self.filter.matches(&req);
+        let _permit = if matches && call {
+            let Ok(permit) = self.permits.try_acquire() else {
+                return (
+                    OutgoingResponse {
+                        header: ResponseHeader::err(req.header.id, "service busy"),
+                        body: vec![],
+                    },
+                    false,
+                );
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let counted = matches && reserve(&self.slots);
+        let mut out = if counted {
+            self.deliver(&mut req).await
+        } else {
+            let reason = if call { "no authorized handler for this tag" } else { "no matching listener" };
+            OutgoingResponse { header: ResponseHeader::err(req.header.id.clone(), reason), body: vec![] }
+        };
+        if call && counted {
+            return (out, true);
         }
-        let counted = self.filter.matches(&req);
-        let mut out = if counted { self.deliver(&mut req) } else { reject("no matching listener") };
         let req = Arc::new(req);
         let mut replies = Vec::new();
         for (filter, tx) in clients.lock().unwrap().iter() {
@@ -267,11 +374,24 @@ impl Receiver {
                 if tx.try_send((req.clone(), ack)).is_ok() {
                     replies.push(reply);
                 }
+                if call {
+                    break;
+                }
             }
         }
         for reply in replies {
-            if reply.await.unwrap_or(false) {
-                out.header = ResponseHeader::ok(req.header.id.clone());
+            if call {
+                out = reply.await.unwrap_or_else(|_| OutgoingResponse {
+                    header: ResponseHeader::err(
+                        req.header.id.clone(),
+                        "handler disconnected; outcome unknown",
+                    ),
+                    body: vec![],
+                });
+            } else if let Ok(Ok(response)) = timeout(LOCAL_TIMEOUT, reply).await
+                && response.header.ok
+            {
+                out = response;
             }
         }
         (out, counted)
@@ -300,9 +420,16 @@ impl Receiver {
         let (local, jobs) = mpsc::channel(CONCURRENCY);
         let hub =
             Hub { key, ready, built: built.clone(), clients: clients.clone(), owner: self.clone(), local };
-        let network = accept_filtered(built, authorize, CONCURRENCY, max, left, jobs, move |req| {
-            owner.clone().fanout(req, peers.clone())
-        });
+        // Leave independent capacity for chat while a service is busy.
+        let network = accept_filtered(
+            built,
+            authorize,
+            self.concurrency() + CONCURRENCY,
+            max,
+            left,
+            jobs,
+            move |req| owner.clone().fanout(req, peers.clone()),
+        );
         tokio::pin!(network);
         loop {
             tokio::select! {
@@ -314,36 +441,70 @@ impl Receiver {
         }
     }
 
-    async fn follow(&self, port: u16, key: [u8; 32], handled: &mut usize, max: Option<usize>) -> Result<()> {
-        let mut s = timeout(LOCAL_TIMEOUT, connect(port, key)).await??;
+    async fn follow(
+        self: &Arc<Self>,
+        addr: Address,
+        handled: &mut usize,
+        max: Option<usize>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let mut s = timeout(LOCAL_TIMEOUT, connect(addr)).await??;
         s.write_u8(0).await?;
         write_json(&mut s, &self.filter).await?;
-        read_json::<Ready>(&mut s).await?.announce(self.opts.ready_file.as_deref())?;
+        let ready: Result<Ready, String> = read_json(&mut s).await?;
+        ready.map_err(anyhow::Error::msg)?.announce(self.opts.ready_file.as_deref())?;
+        let (mut read, write) = s.into_split();
+        let write = Arc::new(tokio::sync::Mutex::new(write));
+        let mut tasks = tokio::task::JoinSet::new();
         while max != Some(*handled) {
-            let (mut req, len): (IncomingRequest, usize) = read_json(&mut s).await?;
-            ensure!(len <= self.filter.max_bytes, "oversize local message");
-            req.body.resize(len, 0);
-            s.read_exact(&mut req.body).await?;
+            let next = read_json(&mut read);
+            let (seq, mut req, len): (u64, IncomingRequest, usize) = match deadline {
+                Some(end) => match tokio::time::timeout_at(end, next).await {
+                    Ok(result) => result?,
+                    Err(_) => break,
+                },
+                None => next.await?,
+            };
+            req.body = read_body(&mut read, len, self.filter.max_bytes).await?;
             ensure!(self.filter.matches(&req), "unexpected local delivery");
-            let reply = self.deliver(&mut req);
+            let receiver = self.clone();
+            let writer = write.clone();
+            let process = async move {
+                let reply = receiver.deliver(&mut req).await;
+                let mut writer = writer.lock().await;
+                write_json(&mut *writer, &(seq, reply.header, reply.body.len())).await?;
+                writer.write_all(&reply.body).await?;
+                Ok::<_, anyhow::Error>(())
+            };
             *handled += 1;
-            s.write_u8(u8::from(reply.header.ok)).await?;
+            if self.handler.is_some() {
+                tasks.spawn(process);
+                if tasks.len() >= self.concurrency() {
+                    tasks.join_next().await.unwrap()??;
+                }
+            } else {
+                process.await?;
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            result??;
         }
         Ok(())
     }
 
-    async fn join(&self, path: &Path, handled: &mut usize, max: Option<usize>) -> Result<Option<File>> {
-        let mut retry = false;
-        while max != Some(*handled) {
+    async fn join(
+        self: &Arc<Self>,
+        path: &Path,
+        handled: &mut usize,
+        max: Option<usize>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<File>> {
+        while max != Some(*handled) && deadline.is_none_or(|end| Instant::now() < end) {
             if let Some(owner) = lock(path)? {
                 return Ok(Some(owner));
             }
-            // Another process can hold the lock before publishing its new port.
-            let data = fs::read(path).unwrap_or_default();
-            ensure!(!retry || data != b"serve", "identity is in use by serve");
-            retry = true;
-            if let Ok((port, key)) = serde_json::from_slice(&data) {
-                if let Err(e) = self.follow(port, key, handled, max).await {
+            if let Some(addr) = rendezvous(path)? {
+                if let Err(e) = self.follow(addr, handled, max, deadline).await {
                     match e.downcast_ref::<io::Error>().map(io::Error::kind) {
                         Some(
                             UnexpectedEof | ConnectionReset | BrokenPipe | ConnectionAborted
@@ -371,11 +532,8 @@ impl Receiver {
         let mut handled = 0;
         let started = Instant::now();
         let budget = seconds.map(Duration::from_secs);
-        let join = self.join(&path, &mut handled, max);
-        let owner = match budget {
-            Some(left) => timeout(left, join).await.unwrap_or(Ok(None))?,
-            None => join.await?,
-        };
+        let receiver = Arc::new(self);
+        let owner = receiver.join(&path, &mut handled, max, budget.map(|d| started + d)).await?;
         let Some(_owner) = owner else { return Ok(handled) };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let mut key = [0u8; 32];
@@ -388,13 +546,16 @@ impl Receiver {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.write_all(&serde_json::to_vec(&(listener.local_addr()?.port(), key))?)?;
         let left = budget.map(|b| b.saturating_sub(started.elapsed()));
         let built = build_endpoint(ident, relay, true, Duration::from_secs(20)).await?;
+        file.write_all(&serde_json::to_vec(&Address { port: listener.local_addr()?.port(), key })?)?;
         let ready = Ready::new(ident, &built);
-        ready.announce(self.opts.ready_file.as_deref())?;
+        ready.announce(receiver.opts.ready_file.as_deref())?;
         let remaining = max.map(|n| n - handled);
-        handled += Arc::new(self).own(&built, ready, listener, key, remaining, left).await?;
+        if let Some(n) = remaining {
+            receiver.slots.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+        handled += receiver.own(&built, ready, listener, key, remaining, left).await?;
         built.close(None).await;
         Ok(handled)
     }

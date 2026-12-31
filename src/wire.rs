@@ -18,6 +18,9 @@ pub enum RequestKind {
     Ping,
     Msg,
     Req,
+    // Older servers ignore unknown header fields. A distinct kind prevents
+    // a tagged call from ever invoking a legacy untagged handler.
+    TaggedReq,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

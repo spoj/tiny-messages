@@ -22,7 +22,7 @@ use tiny_messages::{
     },
     net::{
         BuiltEndpoint, ExchangeOpts, IncomingRequest, OutgoingResponse, RelaySetting,
-        accept_and_handle, build_endpoint, run_exchange, run_ping,
+        build_endpoint, run_exchange, run_ping,
     },
     peers::{
         Allowlist, PeerDirectory, default_writable_peers_file, remove_peer, upsert_peer,
@@ -156,6 +156,9 @@ enum Command {
 
     /// Send a 1-to-1 request and print the peer's live response on the same QUIC stream.
     Call {
+        /// Call only the service registered for this exact tag.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        tag: Option<String>,
         /// Peer name from peers.json or raw 64-hex EndpointId.
         peer: String,
         #[command(flatten)]
@@ -187,6 +190,9 @@ enum Command {
 
     /// Serve incoming ping, message, and request-reply calls from allowed peers.
     Serve {
+        /// Handle only calls to this exact tag (never ordinary messages).
+        #[arg(long, value_name = "NAME", requires = "exec", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        tag: Option<String>,
         #[command(flatten)]
         listen: ListenOpts,
         /// Maximum concurrent in-flight requests.
@@ -529,13 +535,19 @@ async fn run_exec_handler(
 
     let mut cmd = TokioCommand::new(program);
     cmd.args(args)
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .env_remove("TMSG_TAG")
+        .env_remove("TMSG_FROM_NAME")
         .env("TMSG_FROM_ID", req.from_id.to_string())
         .env("TMSG_MSG_ID", &req.header.id)
         .env("TMSG_SELF_NAME", ident.name())
         .env("TMSG_SELF_ID", ident.id().to_string());
+    if let Some(ref tag) = req.header.tag {
+        cmd.env("TMSG_TAG", tag);
+    }
     if let Some(ref name) = req.from_name {
         cmd.env("TMSG_FROM_NAME", name);
     }
@@ -559,12 +571,17 @@ async fn run_exec_handler(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&req.body).await;
-        let _ = stdin.shutdown().await;
-    }
-
-    let output = match child.wait_with_output().await {
+    let stdin = child.stdin.take();
+    let write_input = async {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&req.body).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
+    // Drain stdout and stderr while writing; a streaming handler may fill
+    // its output pipe before it has consumed the entire request.
+    let (_, result) = tokio::join!(write_input, child.wait_with_output());
+    let output = match result {
         Ok(o) => o,
         Err(e) => {
             return OutgoingResponse {
@@ -931,6 +948,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
 
         Command::Call {
+            tag,
             peer,
             payload,
             dial,
@@ -940,30 +958,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let target = dir.resolve_target(&peer, dial.peer_relay.as_deref())?;
             let (body, content_type, filename) = read_payload(&payload, cli.max_bytes)?;
             let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
-            let built = build_endpoint(
-                &ident,
-                &relay_setting,
-                false,
-                Duration::from_secs(dial.timeout.max(5)),
-            )
-            .await?;
-
-            let header = RequestHeader::new(RequestKind::Req, content_type, filename)?;
-            let res = run_exchange(
-                &built,
-                &target,
-                header,
-                &body,
-                ExchangeOpts {
-                    direct_addrs: &dial.addrs,
-                    max_response_bytes: cli.max_bytes,
-                    timeout: Duration::from_secs(dial.timeout),
-                    retry: Duration::from_secs(dial.retry),
-                },
-            )
-            .await;
-            built.close(Some(Duration::from_millis(300))).await;
-            let res = res?;
+            let kind = if tag.is_some() { RequestKind::TaggedReq } else { RequestKind::Req };
+            let mut header = RequestHeader::new(kind, content_type, filename)?;
+            header.tag = tag;
+            let message = shared::Message { target, header, dial, max_bytes: cli.max_bytes, len: body.len() };
+            let res = message.send(&state_dir, &ident, &relay_setting, &body).await?;
 
             if cli.json {
                 let (text, body_b64) = match std::str::from_utf8(&res.body) {
@@ -1013,88 +1012,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
 
-        cmd @ (Command::Recv { .. } | Command::Listen { .. }) => {
-            let (listen, max, timeout, once) = match cmd {
-                Command::Recv { listen, timeout } => (listen, Some(1), Some(timeout), true),
-                Command::Listen { listen, max, timeout } => (listen, max, timeout, false),
-                _ => unreachable!(),
-            };
+        cmd @ (Command::Recv { .. } | Command::Listen { .. } | Command::Serve { .. }) => {
             let ident = load_identity(&state_dir, cli.identity.as_deref())?;
             let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
             let relay = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
+            let once = matches!(cmd, Command::Recv { .. });
+            let (listen, max, timeout, handler) = match cmd {
+                Command::Recv { listen, timeout } => (listen, Some(1), Some(timeout), None),
+                Command::Listen { listen, max, timeout } => (listen, max, timeout, None),
+                Command::Serve { listen, tag, max, timeout, concurrency, exec, exec_args } => {
+                    let handler = exec.map(|program| shared::Handler {
+                        program, args: exec_args, ident: ident.clone(), concurrency: concurrency.max(1),
+                    });
+                    let subscription = Subscription { opts: listen, tags: tag.into_iter().collect() };
+                    (subscription, max, timeout, handler)
+                }
+                _ => unreachable!(),
+            };
             let allow = Allowlist::from_directory(&dir, &listen.opts.allow, listen.opts.allow_any)?;
-            let receiver = shared::Receiver::new(listen, allow, cli.max_bytes, cli.json);
+            let receiver = shared::Receiver::new(listen, allow, cli.max_bytes, cli.json, handler);
             let handled = receiver.run(&state_dir, &ident, &relay, max, timeout).await?;
             Ok(if once && handled == 0 { ExitCode::from(EXIT_TIMEOUT) } else { ExitCode::SUCCESS })
-        }
-
-        Command::Serve {
-            listen,
-            concurrency,
-            max,
-            timeout,
-            exec,
-            exec_args,
-        } => {
-            let ident = Arc::new(load_identity(&state_dir, cli.identity.as_deref())?);
-            let dir = PeerDirectory::load(&explicit_peers, &state_dir)?;
-            let allowlist = Arc::new(Allowlist::from_directory(
-                &dir,
-                &listen.allow,
-                listen.allow_any,
-            )?);
-            let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
-            let _lock = shared::exclusive(&state_dir, &ident)?;
-            let built = build_endpoint(&ident, &relay_setting, true, Duration::from_secs(20)).await?;
-            Ready::new(&ident, &built).announce(listen.ready_file.as_deref())?;
-
-            let save_dir = listen.save_dir.clone();
-            let json_mode = cli.json;
-            let max_bytes = cli.max_bytes;
-            let exec_prog = exec.map(Arc::new);
-            let exec_args = Arc::new(exec_args);
-            let ident_h = ident.clone();
-
-            let handler = Arc::new(move |req: IncomingRequest| {
-                let save_dir = save_dir.clone();
-                let exec_prog = exec_prog.clone();
-                let exec_args = exec_args.clone();
-                let ident_h = ident_h.clone();
-                async move {
-                    match req.header.kind {
-                        RequestKind::Ping => OutgoingResponse {
-                            header: ResponseHeader::ok(req.header.id),
-                            body: req.body,
-                        },
-                        RequestKind::Msg => deliver_incoming_msg(&req, save_dir.as_deref(), json_mode),
-                        RequestKind::Req => match exec_prog {
-                            Some(ref prog) => {
-                                run_exec_handler(prog, &exec_args, &ident_h, &req, max_bytes).await
-                            }
-                            None => OutgoingResponse {
-                                header: ResponseHeader::err(
-                                    req.header.id,
-                                    "no --exec handler configured on server",
-                                ),
-                                body: Vec::new(),
-                            },
-                        },
-                    }
-                }
-            });
-
-            let _handled = accept_and_handle(
-                &built,
-                allowlist,
-                cli.max_bytes,
-                concurrency,
-                max,
-                timeout.map(Duration::from_secs),
-                handler,
-            )
-            .await?;
-            built.close(None).await;
-            Ok(ExitCode::SUCCESS)
         }
     }
 }
