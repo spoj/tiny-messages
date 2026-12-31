@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Address Herdr Core (HC) terminals by message tag or dedicated Iroh identity.
+//! Address Herdr Core (HC) terminals by tag on an existing device identity.
 //! Messages never become terminal input.
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,14 +15,10 @@ use std::{
 };
 use tiny_messages::{
     identity::{
-        LocalIdentity, default_state_dir, delete_identity, init_identity, load_identity,
+        LocalIdentity, default_state_dir, delete_identity, load_identity,
         read_default_identity_name,
     },
-    net::RelaySetting,
-    peers::{
-        PeerDirectory, default_writable_peers_file, register_local_peer, unregister_local_peer,
-        upsert_peer,
-    },
+    peers::{PeerDirectory, unregister_local_peer},
 };
 
 #[derive(Parser)]
@@ -46,17 +42,13 @@ struct Cli {
     #[arg(long, env = "TMSG_RELAY", global = true)]
     relay: Option<String>,
 
-    /// Use a named identity instead of terminal labels; launch/here bind it without a tag.
+    /// Use an existing local identity instead of the default.
     #[arg(long = "as", value_name = "NAME", conflicts_with = "term")]
     identity: Option<String>,
 
     /// Inspect or act on another local HC terminal by HC name/ID instead of the current terminal.
     #[arg(long)]
     term: Option<String>,
-
-    /// Launch/bind with a dedicated identity and publish its public ID in peers.json.
-    #[arg(long)]
-    register: bool,
 
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
@@ -129,6 +121,9 @@ enum Action {
     Call {
         peer: String,
         input: Option<String>,
+        /// Exact service tag on the destination.
+        #[arg(long, value_name = "NAME")]
+        tag: Option<String>,
         #[arg(long)]
         text: Option<String>,
         #[arg(long, default_value_t = 60)]
@@ -266,52 +261,12 @@ struct Binding {
 
 impl Binding {
     fn create(cli: &Cli, state_dir: &Path) -> Result<Self> {
-        let (identity, tag) = if cli.identity.is_some() || cli.register {
-            let name = cli.identity.clone().map_or_else(random_hc_name, Ok)?;
-            let (identity, _) = init_identity(state_dir, &name, false, false)?;
-            (identity, None)
-        } else {
-            let name = env::var("TMSG_AS").ok();
-            (
-                load_identity(state_dir, name.as_deref())?,
-                Some(random_hc_name()?),
-            )
-        };
-        let binding = Self {
-            identity,
+        let name = cli.identity.clone().or_else(|| env::var("TMSG_AS").ok());
+        Ok(Self {
+            identity: load_identity(state_dir, name.as_deref())?,
             state_dir: state_dir.to_path_buf(),
-            tag,
-        };
-        if binding.tag.is_none() {
-            binding.register(cli)?;
-        }
-        Ok(binding)
-    }
-
-    fn register(&self, cli: &Cli) -> Result<()> {
-        let name = self.identity.name();
-        let id = self.identity.id();
-        let relay = RelaySetting::peer_relay_override(cli.relay.as_deref());
-        let note = Some("hc terminal");
-        register_local_peer(&self.state_dir, name, id, relay, note)?;
-        if cli.register {
-            let from_env;
-            let explicit_peers = if cli.peers.is_empty() {
-                from_env = env::var_os("TMSG_PEERS")
-                    .map(|raw| {
-                        env::split_paths(&raw)
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                &from_env
-            } else {
-                &cli.peers
-            };
-            let shared = default_writable_peers_file(explicit_peers)?;
-            upsert_peer(&shared, name, id, relay, note, None)?;
-        }
-        Ok(())
+            tag: Some(random_hc_name()?),
+        })
     }
 
     fn from_terminal(term: &Value, state_dir: &Path) -> Result<Self> {
@@ -489,12 +444,7 @@ fn bind_here(cli: &Cli, state_dir: &Path) -> Result<()> {
     ensure!(local_term(addr), "expected a local HC terminal address");
     if cli.identity.is_none() && label_value(&term, "tmsg-as").is_some() {
         let binding = Binding::from_terminal(&term, state_dir)?;
-        if !cli.register || binding.tag.is_none() {
-            if cli.register {
-                binding.register(cli)?;
-            }
-            return binding.print_addr(Some(addr), cli.json);
-        }
+        return binding.print_addr(Some(addr), cli.json);
     }
 
     let labeled_state = label_value(&term, "tmsg-state-dir").map(Path::new);
@@ -644,11 +594,15 @@ fn run_tmsg(cli: &Cli, binding: &Binding, action: &Action) -> Result<ExitCode> {
         Action::Call {
             peer,
             input,
+            tag,
             text,
             timeout,
             retry,
         } => {
             cmd = binding.tmsg(cli, "call");
+            if let Some(tag) = tag {
+                cmd.arg("--tag").arg(tag);
+            }
             cmd.arg(peer)
                 .arg("--timeout")
                 .arg(timeout.to_string())
