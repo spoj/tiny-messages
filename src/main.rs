@@ -204,7 +204,7 @@ enum Command {
     },
 }
 
-#[derive(Args, Default)]
+#[derive(Args, Default, serde::Serialize, serde::Deserialize)]
 struct DialOpts {
     /// Per-attempt timeout in seconds.
     #[arg(long, default_value_t = 30)]
@@ -858,31 +858,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let target = dir.resolve_target(&peer, dial.peer_relay.as_deref())?;
             let (body, content_type, filename) = read_payload(&payload, cli.max_bytes)?;
             let relay_setting = dir.resolve_relay(cli.relay.as_deref(), Some(ident.name()))?;
-            let built = build_endpoint(
-                &ident,
-                &relay_setting,
-                false,
-                Duration::from_secs(dial.timeout.max(5)),
-            )
-            .await?;
-
             let mut header = RequestHeader::new(RequestKind::Msg, content_type, filename)?;
             header.tag = tag;
-            let res = run_exchange(
-                &built,
-                &target,
-                header,
-                &body,
-                ExchangeOpts {
-                    direct_addrs: &dial.addrs,
-                    max_response_bytes: cli.max_bytes,
-                    timeout: Duration::from_secs(dial.timeout),
-                    retry: Duration::from_secs(dial.retry),
-                },
-            )
-            .await;
-            built.close(Some(Duration::from_millis(300))).await;
-            let res = res?;
+            let message = shared::Message { target, header, dial, max_bytes: cli.max_bytes, len: body.len() };
+            let res = message.send(&state_dir, &ident, &relay_setting, &body).await?;
+            let target = message.target;
 
             if !res.response.ok {
                 bail!(

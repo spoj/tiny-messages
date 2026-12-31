@@ -648,14 +648,14 @@ fn tags_route_to_matching_local_listeners() {
         assert!(out.status.success(), "init {name}: {out:?}");
     }
 
-    let start = |name: &str, args: &[&str]| {
+    let start_as = |identity: &str, name: &str, args: &[&str]| {
         let ready_file = dir.path().join(format!("{name}.json"));
         let child = Command::new(tmsg_bin())
             .arg("--state-dir")
             .arg(&state)
             .arg("--peers")
             .arg(&peers)
-            .args(["--as", "listener", "--relay", "none", "--json"])
+            .args(["--as", identity, "--relay", "none", "--json"])
             .args(args)
             .args(["--timeout", "15", "--ready-file"])
             .arg(&ready_file)
@@ -666,6 +666,7 @@ fn tags_route_to_matching_local_listeners() {
         let guard = ChildGuard::new(child);
         (guard, wait_ready(&ready_file, Duration::from_secs(10)))
     };
+    let start = |name: &str, args: &[&str]| start_as("listener", name, args);
     let (all, ready) = start("all", &["listen", "--max", "4"]);
     let (filtered, filtered_ready) = start(
         "filtered",
@@ -729,6 +730,20 @@ fn tags_route_to_matching_local_listeners() {
     assert!(!send(&addr, "wrong tag", Some("other")).status.success());
     assert!(send(&addr, "after", audit).status.success());
     check(backup, &[("before", audit), ("after", audit)]);
+
+    // Send through an active endpoint, both to itself and to a remote peer.
+    let (local, _) = start("local", &["recv", "--tag", "hc"]);
+    let (remote, ready) = start_as("sender", "remote", &["recv"]);
+    let from_local = |args: &[&str]| {
+        let mut cmd = vec!["--as", "listener", "--relay", "none", "send"];
+        cmd.extend_from_slice(args);
+        let out = run_tmsg(&state, &peers, &cmd);
+        assert!(out.status.success(), "local send: {out:?}");
+    };
+    from_local(&["sender", "--text", "remote", "--addr", &first_addr(&ready)]);
+    check(remote, &[("remote", None)]);
+    from_local(&["listener", "--text", "self", "--tag", "hc"]);
+    check(local, &[("self", Some("hc"))]);
 }
 
 #[test]

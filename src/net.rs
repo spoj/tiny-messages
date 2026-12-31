@@ -262,7 +262,7 @@ pub async fn run_ping(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExchangeResult {
     pub id: String,
     pub response: ResponseHeader,
@@ -346,12 +346,15 @@ where
 {
     accept_filtered(
         built, move |id| Some((allowlist.is_allowed(id)?, max_bytes)), concurrency, max_requests,
-        idle_timeout, move |req| {
+        idle_timeout, tokio::sync::mpsc::channel(1).1, move |req| {
             let reply = handler(req);
             async move { (reply.await, true) }
         },
     ).await
 }
+
+/// An in-process delivery returns whether it consumed one receive slot.
+pub type LocalDelivery = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
 
 /// A shared listener can authorize additional subscribers and handle a message
 /// for them without counting it toward its own receive limit.
@@ -361,6 +364,7 @@ pub async fn accept_filtered<F, Fut>(
     concurrency: usize,
     max_requests: Option<usize>,
     idle_timeout: Option<Duration>,
+    mut local: tokio::sync::mpsc::Receiver<LocalDelivery>,
     handler: F,
 ) -> Result<usize>
 where
@@ -381,24 +385,20 @@ where
             break;
         }
 
-        let accept_fut = endpoint.accept();
-        let incoming_opt = if let Some(dl) = deadline {
-            let rem = dl.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
+        let expired = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                None => std::future::pending().await,
             }
-            tokio::select! {
-                res = tokio::time::timeout(rem, accept_fut) => match res {
-                    Ok(v) => v,
-                    Err(_) => break,
-                },
-                _ = tokio::signal::ctrl_c() => break,
+        };
+        let incoming_opt = tokio::select! {
+            _ = expired => break,
+            _ = tokio::signal::ctrl_c() => break,
+            Some(deliver) = local.recv() => {
+                handled += usize::from(deliver.await);
+                continue;
             }
-        } else {
-            tokio::select! {
-                v = accept_fut => v,
-                _ = tokio::signal::ctrl_c() => break,
-            }
+            incoming = endpoint.accept() => incoming,
         };
 
         let Some(incoming) = incoming_opt else {

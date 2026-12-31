@@ -54,7 +54,7 @@ pub struct PeerInfo {
     pub source: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedTarget {
     pub name: Option<String>,
     pub id: EndpointId,
