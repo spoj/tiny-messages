@@ -3,8 +3,9 @@ set -euo pipefail
 
 BIN_DIR="${1:-$(pwd)/target/debug}"
 HC_TMSG="$BIN_DIR/hc-tmsg"
-if [[ ! -x "$HC_TMSG" ]]; then
-  echo "missing $HC_TMSG (run cargo build first)" >&2
+TMSG="$BIN_DIR/tmsg"
+if [[ ! -x "$HC_TMSG" || ! -x "$TMSG" ]]; then
+  echo "missing binaries in $BIN_DIR (run cargo build first)" >&2
   exit 1
 fi
 
@@ -12,57 +13,77 @@ TMP="$(mktemp -d)"
 TERM_A="tmsg-v2-a-$$"
 TERM_B="tmsg-v2-b-$$"
 cleanup() {
-  hc kill "$TERM_A" >/dev/null 2>&1 || true
-  hc rm "$TERM_A" >/dev/null 2>&1 || true
-  hc kill "$TERM_B" >/dev/null 2>&1 || true
-  hc rm "$TERM_B" >/dev/null 2>&1 || true
+  for pid in "${WAIT_PID:-}" "${LISTEN_PID:-}"; do
+    [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true
+  done
+  for term in "$TERM_A" "$TERM_B"; do
+    hc kill "$term" >/dev/null 2>&1 || true
+    hc rm "$term" >/dev/null 2>&1 || true
+  done
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-export TMSG_STATE_DIR="$TMP/state"
-export TMSG_RELAY="${TMSG_RELAY:-n0}"
+export TMSG_STATE_DIR="$TMP/state" TMSG_PEERS="$TMP/peers.json" TMSG_RELAY=none
+unset TMSG_AS
+NAME=hc-smoke
+"$TMSG" init "$NAME" --register --default > /dev/null
 
-echo "=== 1. Launch two HC terminals with distinct Iroh identities ==="
-OUT_A="$("$HC_TMSG" --bg --json --name "$TERM_A" -- sh -c 'sleep 60')"
-OUT_B="$("$HC_TMSG" --bg --json --name "$TERM_B" -- sh -c 'sleep 60')"
-NAME_A="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_as"])' "$OUT_A")"
-ID_A="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_id"])' "$OUT_A")"
-NAME_B="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_as"])' "$OUT_B")"
-ID_B="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tmsg_id"])' "$OUT_B")"
+read_json() {
+  python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
 
-echo "TERM_A: $NAME_A $ID_A"
-echo "TERM_B: $NAME_B $ID_B"
-[[ "$NAME_A" != "$NAME_B" ]]
-[[ "$ID_A" != "$ID_B" ]]
+ready() {
+  for _ in $(seq 1 100); do
+    if grep -q '^READY ' "$1"; then return; fi
+    sleep 0.1
+  done
+  echo "receiver did not become ready" >&2
+  tail "$1" >&2
+  return 1
+}
 
-echo "=== 2. Verify hc-tmsg --term addr ==="
-ADDR_A="$("$HC_TMSG" --term "$TERM_A" addr)"
-[[ "$ADDR_A" == "$NAME_A $ID_A" ]]
+echo "=== Launch two terminals on one identity with distinct tags ==="
+OUT_A="$("$HC_TMSG" --bg --no-notify --json --name "$TERM_A" -- sleep 60)"
+OUT_B="$("$HC_TMSG" --bg --no-notify --json --name "$TERM_B" -- sleep 60)"
+ID="$(read_json tmsg_id <<< "$OUT_A")"
+TAG_A="$(read_json tmsg_tag <<< "$OUT_A")"
+TAG_B="$(read_json tmsg_tag <<< "$OUT_B")"
+[[ "$(read_json tmsg_as <<< "$OUT_A")" == "$NAME" ]]
+[[ "$(read_json tmsg_as <<< "$OUT_B")" == "$NAME" ]]
+[[ "$(read_json tmsg_id <<< "$OUT_B")" == "$ID" ]]
+[[ "$TAG_A" =~ ^hc-[0-9a-f]{8}$ && "$TAG_B" =~ ^hc-[0-9a-f]{8}$ && "$TAG_A" != "$TAG_B" ]]
+[[ "$("$HC_TMSG" --term "$TERM_A" addr)" == "$NAME $ID $TAG_A" ]]
+[[ "$("$HC_TMSG" --term "$TERM_B" --json here | read_json tag)" == "$TAG_B" ]]
+keys=("$TMSG_STATE_DIR"/keys/*.key)
+[[ "${keys[*]}" == "$TMSG_STATE_DIR/keys/$NAME.key" ]]
 
-echo "=== 3. Live wait on TERM_B + send from TERM_A ==="
-"$HC_TMSG" --term "$TERM_B" --json wait --timeout 20 >"$TMP/recv.json" 2>"$TMP/recv.err" &
+echo "=== Route messages by the default tag and explicit tag overrides ==="
+"$HC_TMSG" --term "$TERM_B" --json wait --timeout 20 >"$TMP/wait.json" 2>"$TMP/wait.err" &
 WAIT_PID=$!
-for _ in $(seq 1 60); do
-  if grep -q "^READY " "$TMP/recv.err" 2>/dev/null; then break; fi
-  sleep 0.2
-done
+ready "$TMP/wait.err"
+"$HC_TMSG" --term "$TERM_A" --json listen --tag build --tag review --max 2 --timeout 20 \
+  >"$TMP/listen.json" 2>"$TMP/listen.err" &
+LISTEN_PID=$!
+ready "$TMP/listen.err"
 
-"$HC_TMSG" --term "$TERM_A" send "$NAME_B" --text "hello from hc terminal A" --timeout 20 >/dev/null
+"$HC_TMSG" --term "$TERM_A" send "$NAME" --tag "$TAG_B" --text "one" --timeout 5 >/dev/null
 wait "$WAIT_PID"
+WAIT_PID=
+"$HC_TMSG" --term "$TERM_B" send "$NAME" --tag build --text "two" --timeout 5 >/dev/null
+"$HC_TMSG" --term "$TERM_B" send "$NAME" --tag review --text "three" --timeout 5 >/dev/null
+wait "$LISTEN_PID"
+LISTEN_PID=
 
-python3 - "$TMP/recv.json" "$NAME_A" "$ID_A" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-assert d["from_name"] == sys.argv[2], d
-assert d["from"] == sys.argv[3], d
-assert d["text"] == "hello from hc terminal A", d
-print("HC_SMOKE_OK", d["id"], d["paths"])
+python3 - "$TMP" "$NAME" "$ID" "$TAG_B" <<'PY'
+import json, pathlib, sys
+root, name, endpoint, tag = sys.argv[1:]
+for file, expected in [
+    ("wait.json", [("one", tag)]),
+    ("listen.json", [("two", "build"), ("three", "review")]),
+]:
+    messages = [json.loads(line) for line in (pathlib.Path(root) / file).read_text().splitlines()]
+    assert [(msg["text"], msg["tag"]) for msg in messages] == expected, messages
+    assert all(msg["from_name"] == name and msg["from"] == endpoint for msg in messages), messages
+print("HC_SMOKE_OK")
 PY
-
-echo "=== 4. Kill terminals and verify hc-tmsg clean ==="
-hc kill "$TERM_A" >/dev/null 2>&1 || true
-hc rm "$TERM_A" >/dev/null 2>&1 || true
-hc kill "$TERM_B" >/dev/null 2>&1 || true
-hc rm "$TERM_B" >/dev/null 2>&1 || true
-"$HC_TMSG" clean --json
